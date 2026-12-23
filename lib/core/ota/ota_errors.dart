@@ -1,0 +1,47 @@
+/// OTA 稳定错误码与中文文案映射（供状态层、页面与测试统一引用）。
+class OtaErrorCode {
+  static const String notReady = 'not_ready';
+  static const String deviceTypeUnknown = 'device_type_unknown';
+  static const String unsupportedBoard = 'unsupported_board';
+  static const String invalidPackage = 'invalid_package';
+  static const String invalidZip = 'invalid_zip';
+  static const String packageTooLarge = 'package_too_large';
+  static const String releaseFailed = 'release_failed';
+  static const String firmwareMissing = 'firmware_missing';
+  static const String firmwareChecksumMismatch = 'firmware_checksum_mismatch';
+  static const String firmwareSizeMismatch = 'firmware_size_mismatch';
+  static const String packageChecksumMismatch = 'package_checksum_mismatch';
+  static const String missingSignature = 'missing_signature';
+  static const String invalidSignature = 'invalid_signature';
+  static const String versionCodeMismatch = 'version_code_mismatch';
+  static const String downgradeRejected = 'downgrade_rejected';
+  static const String versionNotChanged = 'version_not_changed';
+  static const String reconnectTimeout = 'reconnect_timeout';
+  static const String cancelled = 'cancelled';
+  static const String otaError = 'ota_error';
+}
+
+const Map<String, String> _otaErrorLabels = <String, String>{
+  OtaErrorCode.notReady: '设备未就绪',
+  OtaErrorCode.deviceTypeUnknown: '无法识别设备类型',
+  OtaErrorCode.unsupportedBoard: '不支持的设备类型',
+  OtaErrorCode.invalidPackage: '固件包无效',
+  OtaErrorCode.invalidZip: '固件压缩包已损坏',
+  OtaErrorCode.packageTooLarge: '固件包超出大小限制',
+  OtaErrorCode.releaseFailed: '检查更新失败',
+  OtaErrorCode.firmwareMissing: '固件包缺少固件镜像',
+  OtaErrorCode.firmwareChecksumMismatch: '固件校验失败',
+  OtaErrorCode.firmwareSizeMismatch: '固件大小不一致',
+  OtaErrorCode.packageChecksumMismatch: '固件包校验失败',
+  OtaErrorCode.missingSignature: '固件包缺少签名文件',
+  OtaErrorCode.invalidSignature: '固件签名校验失败',
+  OtaErrorCode.versionCodeMismatch: '固件版本号与版本编码不一致',
+  OtaErrorCode.downgradeRejected: '云端版本低于设备当前版本，已拒绝降级',
+  OtaErrorCode.versionNotChanged: '升级后版本未变化',
+  OtaErrorCode.reconnectTimeout: '设备重启后未重新连接',
+  OtaErrorCode.cancelled: '已取消',
+  OtaErrorCode.otaError: '升级失败',
+};
+
+/// 将 OTA 错误码翻译为中文提示；未知错误码原样返回。
+String otaErrorLabel(String code) => _otaErrorLabels[code] ?? code;
