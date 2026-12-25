@@ -1,0 +1,29 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../features/about/about_page.dart';
+import '../features/automation/automation_page.dart';
+import '../features/devices/binding_list_page.dart';
+import '../features/automation/command_page.dart';
+import '../features/system/system_page.dart';
+import '../features/logs/logs_page.dart';
+import '../features/ota/ota_page.dart';
+
+/// 应用内可跳转的页面；页面层只依赖路由表，不直接引用其它 feature 的页面文件。
+enum AppPage { bindingList, automation, command, system, ota, logs, about }
+
+Widget buildAppPage(AppPage page) => switch (page) {
+      AppPage.bindingList => const BindingListPage(),
+      AppPage.automation => const AutomationPage(),
+      AppPage.command => const CommandPage(),
+      AppPage.system => const SystemPage(),
+      AppPage.ota => const OtaPage(),
+      AppPage.logs => const LogsPage(),
+      AppPage.about => const AboutPage(),
+    };
+
+/// 统一的跨页跳转入口。
+Future<void> pushAppPage(BuildContext context, AppPage page) {
+  return Navigator.of(context).push(
+    MaterialPageRoute<void>(builder: (_) => buildAppPage(page)),
+  );
+}
