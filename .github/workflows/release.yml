@@ -1,0 +1,126 @@
+name: Release Android APP
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: app-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # 仅处理正式版本 tag（vX.Y.Z）；nightly 预发布 tag 含 '-' 会被跳过
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Stable release tag must match vMAJOR.MINOR.PATCH, got: ${TAG}"
+            exit 1
+          fi
+          VERSION="$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' pubspec.yaml | head -n 1)"
+          if [[ -z "$VERSION" || "$TAG" != "v$VERSION" ]]; then
+            echo "::error::Tag (${TAG}) != pubspec.yaml version (${VERSION})"
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare Android release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing repository secret ${name}"
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/release-keystore.jks
+          test -s android/app/release-keystore.jks
+          {
+            echo "storePassword=${ANDROID_KEYSTORE_PASSWORD}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS}"
+            echo "storeFile=${GITHUB_WORKSPACE}/android/app/release-keystore.jks"
+          } > android/key.properties
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Generate changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(git describe --tags --abbrev=0 --exclude '*-nightly.*' "${TAG}^" 2>/dev/null || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            git log --no-merges --pretty=format:'%s' "${PREV_TAG}..${TAG}" > "$RUNNER_TEMP/changelog.txt"
+          else
+            : > "$RUNNER_TEMP/changelog.txt"
+          fi
+          if [[ ! -s "$RUNNER_TEMP/changelog.txt" ]]; then
+            git log --no-merges --pretty=format:'%s' -n 30 "$TAG" > "$RUNNER_TEMP/changelog.txt"
+          fi
+          if [[ ! -s "$RUNNER_TEMP/changelog.txt" ]]; then
+            printf 'Release %s\n' "$VERSION" > "$RUNNER_TEMP/changelog.txt"
+          fi
+
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ASSET="car-assistant-app-v${VERSION}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/${ASSET}"
+          (
+            cd dist
+            sha256sum "${ASSET}" > SHA256SUMS.txt
+          )
+          rm -f android/key.properties android/app/release-keystore.jks
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* \
+            --title "车控助手 v${VERSION}" \
+            --notes-file "$RUNNER_TEMP/changelog.txt"
