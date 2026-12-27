@@ -57,6 +57,7 @@ class OtaController extends ChangeNotifier {
 
   Uint8List? _pendingBytes;
   FirmwareReleasePackage? _pendingPackage;
+  FirmwareReleaseInfo? _pendingRelease;
   int _targetVersionCode = 0;
   int _checkGeneration = 0;
   FirmwareDownloadCancelToken? _downloadCancel;
@@ -208,6 +209,7 @@ class OtaController extends ChangeNotifier {
   void _clearPending() {
     _pendingBytes = null;
     _pendingPackage = null;
+    _pendingRelease = null;
     targetSize = 0;
     targetVersion = '';
     changelog = const <String>[];
@@ -217,6 +219,7 @@ class OtaController extends ChangeNotifier {
 
   Future<void> checkCloudUpdate() async {
     if (phase == OtaPhase.checking ||
+        phase == OtaPhase.downloading ||
         phase == OtaPhase.preparing ||
         phase == OtaPhase.receiving ||
         phase == OtaPhase.finished) {
@@ -224,8 +227,7 @@ class OtaController extends ChangeNotifier {
     }
     final int generation = ++_checkGeneration;
     _downloadCancel?.cancel();
-    final FirmwareDownloadCancelToken cancel = FirmwareDownloadCancelToken();
-    _downloadCancel = cancel;
+    _downloadCancel = null;
     phase = OtaPhase.checking;
     progress = 0;
     downloadProgress = 0;
@@ -237,6 +239,7 @@ class OtaController extends ChangeNotifier {
     autoRebooting = false;
     _pendingPackage = null;
     _pendingBytes = null;
+    _pendingRelease = null;
     _targetVersionCode = 0;
     _pendingStart = false;
     _needsVerify = false;
@@ -257,25 +260,16 @@ class OtaController extends ChangeNotifier {
       return;
     }
     try {
-      final FirmwareReleasePackage package = await _release.fetchLatestForBoard(
-        board: board,
-        cancelToken: cancel,
-        onProgress: (int received, int? total) {
-          if (_disposed || generation != _checkGeneration || phase != OtaPhase.checking) return;
-          if (total != null && total > 0) {
-            downloadProgress = (received / total).clamp(0.0, 1.0);
-            _notify();
-          }
-        },
-      );
+      // 仅查询最新 Release 标签与资产元数据，不下载压缩包；直接与设备固件版本比对。
+      final FirmwareReleaseInfo info = await _release.fetchLatestReleaseInfo(board: board);
       if (_disposed || generation != _checkGeneration || phase != OtaPhase.checking) return;
       final int installedCode = firmwareVersionCode(_readVersion());
-      if (installedCode > 0 && package.manifest.versionCode < installedCode) {
+      if (installedCode > 0 && info.versionCode < installedCode) {
         // 云端严格低于当前版本视为降级，直接拒绝（同版本按已是最新处理）。
         _failCheck(generation, OtaErrorCode.downgradeRejected);
         return;
       }
-      if (installedCode > 0 && package.manifest.versionCode == installedCode) {
+      if (installedCode > 0 && info.versionCode == installedCode) {
         phase = OtaPhase.idle;
         progress = 0;
         downloadProgress = 0;
@@ -284,22 +278,19 @@ class OtaController extends ChangeNotifier {
         _notify();
         return;
       }
-      _pendingPackage = package;
-      _pendingBytes = package.firmware;
-      _targetVersionCode = package.manifest.versionCode;
-      targetVersion = package.manifest.version;
-      changelog = package.manifest.changelog;
-      targetSize = package.firmware.length;
+      _pendingRelease = info;
+      _targetVersionCode = info.versionCode;
+      targetVersion = info.version;
+      changelog = info.changelog;
+      targetSize = info.zipSize;
       phase = OtaPhase.available;
-      downloadProgress = 1;
+      downloadProgress = 0;
       error = '';
       _notify();
     } on FirmwareReleaseException catch (e) {
       _failCheck(generation, e.code);
     } catch (_) {
       _failCheck(generation, OtaErrorCode.releaseFailed);
-    } finally {
-      if (identical(_downloadCancel, cancel)) _downloadCancel = null;
     }
   }
 
@@ -309,6 +300,7 @@ class OtaController extends ChangeNotifier {
     if (_disposed || generation != _checkGeneration || phase != OtaPhase.checking) return;
     _pendingPackage = null;
     _pendingBytes = null;
+    _pendingRelease = null;
     _targetVersionCode = 0;
     phase = OtaPhase.error;
     error = reason;
@@ -332,6 +324,7 @@ class OtaController extends ChangeNotifier {
     autoRebooting = false;
     _pendingPackage = null;
     _pendingBytes = null;
+    _pendingRelease = null;
     _targetVersionCode = 0;
     _pendingStart = false;
     _needsVerify = false;
@@ -380,14 +373,85 @@ class OtaController extends ChangeNotifier {
     _notify();
   }
 
-  /// 云端或本地暂存固件后的统一「立即升级」入口。
+  /// 云端或本地暂存固件后的统一「立即升级」入口；云端仅在此时才开始下载固件包。
   Future<void> startPendingUpdate() async {
     if (phase != OtaPhase.available) return;
     if (source == 'local') {
       await startLocalUpdate();
       return;
     }
-    await _startUpdate('cloud');
+    await _startCloudUpdate();
+  }
+
+  /// 点击「立即升级」后下载并校验 Release 固件包，随后进入 OTA 写入。
+  Future<void> _startCloudUpdate() async {
+    final FirmwareReleaseInfo? info = _pendingRelease;
+    if (info == null) {
+      _failOta(OtaErrorCode.releaseFailed);
+      return;
+    }
+    if (!_isConnected()) {
+      _failOta(OtaErrorCode.notReady);
+      return;
+    }
+    final int generation = ++_checkGeneration;
+    _downloadCancel?.cancel();
+    final FirmwareDownloadCancelToken cancel = FirmwareDownloadCancelToken();
+    _downloadCancel = cancel;
+    phase = OtaPhase.downloading;
+    progress = 0;
+    downloadProgress = 0;
+    error = '';
+    _notify();
+    try {
+      final FirmwareReleasePackage package = await _release.downloadReleasePackage(
+        info,
+        cancelToken: cancel,
+        onProgress: (int received, int? total) {
+          if (_disposed || generation != _checkGeneration || phase != OtaPhase.downloading) return;
+          final int? totalBytes =
+              (total != null && total > 0) ? total : (info.zipSize > 0 ? info.zipSize : null);
+          if (totalBytes != null) {
+            downloadProgress = (received / totalBytes).clamp(0.0, 1.0);
+            _notify();
+          }
+        },
+      );
+      if (_disposed || generation != _checkGeneration || phase != OtaPhase.downloading) return;
+      final int installedCode = firmwareVersionCode(_readVersion());
+      if (installedCode > 0 && package.manifest.versionCode < installedCode) {
+        _failOta(OtaErrorCode.downgradeRejected);
+        return;
+      }
+      if (installedCode > 0 && package.manifest.versionCode == installedCode) {
+        phase = OtaPhase.idle;
+        progress = 0;
+        downloadProgress = 0;
+        _clearPending();
+        unawaited(_clearPersistedVerify());
+        _notify();
+        return;
+      }
+      _pendingPackage = package;
+      _pendingBytes = package.firmware;
+      _targetVersionCode = package.manifest.versionCode;
+      targetVersion = package.manifest.version;
+      if (package.manifest.changelog.isNotEmpty) changelog = package.manifest.changelog;
+      targetSize = package.firmware.length;
+      downloadProgress = 1;
+      phase = OtaPhase.available;
+      error = '';
+      _notify();
+      await _startUpdate('cloud');
+    } on FirmwareReleaseException catch (e) {
+      if (_disposed || generation != _checkGeneration) return;
+      _failOta(e.code == 'cancelled' ? OtaErrorCode.cancelled : e.code);
+    } catch (_) {
+      if (_disposed || generation != _checkGeneration) return;
+      _failOta(OtaErrorCode.downloadFailed);
+    } finally {
+      if (identical(_downloadCancel, cancel)) _downloadCancel = null;
+    }
   }
 
   Future<void> startLocalUpdate() async {
@@ -395,6 +459,7 @@ class OtaController extends ChangeNotifier {
         _pendingBytes == null ||
         phase == OtaPhase.preparing ||
         phase == OtaPhase.receiving ||
+        phase == OtaPhase.downloading ||
         phase == OtaPhase.checking ||
         phase == OtaPhase.finished) {
       return;
@@ -749,6 +814,10 @@ class OtaController extends ChangeNotifier {
     }
     if (source == 'cloud' && _pendingPackage != null && _pendingBytes != null) {
       await _startUpdate('cloud');
+      return;
+    }
+    if (source == 'cloud' && _pendingRelease != null) {
+      await _startCloudUpdate();
       return;
     }
     await checkCloudUpdate();

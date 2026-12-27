@@ -128,6 +128,10 @@ class _OtaPageState extends State<OtaPage> {
           leading: leadingCancel,
           primary: const _OtaButtonSpec(label: '正在检查'),
         ),
+      OtaPhase.downloading => _OtaButtonPair(
+          leading: leadingCancel,
+          primary: const _OtaButtonSpec(label: '正在下载'),
+        ),
       OtaPhase.available => _OtaButtonPair(
           leading: leadingCancel,
           primary: _OtaButtonSpec(label: '立即升级', onTap: state.startPendingUpdate),
@@ -185,6 +189,15 @@ class _OtaPageState extends State<OtaPage> {
               ? '${(state.otaDownloadProgress * 100).round()}%'
               : null,
         ),
+      OtaPhase.downloading => MiuixProgressRing(
+          icon: Icons.cloud_download_rounded,
+          value: state.otaDownloadProgress,
+          size: 160,
+          strokeWidth: 8,
+          coreInset: 24,
+          iconSize: 40,
+          centerLabel: '${(state.otaDownloadProgress * 100).round()}%',
+        ),
       OtaPhase.available => const MiuixProgressRing(
           icon: Icons.system_update_alt_rounded,
           value: 1,
@@ -230,7 +243,8 @@ class _OtaPageState extends State<OtaPage> {
 
     final String title = switch (phase) {
       OtaPhase.idle => state.version.isEmpty ? '已是最新' : '已是最新 ${state.version}',
-      OtaPhase.checking => state.otaDownloadProgress > 0 ? '下载中' : '检查中',
+      OtaPhase.checking => '检查中',
+      OtaPhase.downloading => '下载中',
       OtaPhase.available => state.otaSource == 'local'
           ? (state.otaTargetVersion.isEmpty ? '已选择固件' : '已选择固件 ${state.otaTargetVersion}')
           : (state.otaTargetVersion.isEmpty ? '发现新版本' : '发现新版本 ${state.otaTargetVersion}'),
@@ -251,6 +265,7 @@ class _OtaPageState extends State<OtaPage> {
             onBack: () {
               if (phase == OtaPhase.preparing ||
                   phase == OtaPhase.receiving ||
+                  phase == OtaPhase.downloading ||
                   phase == OtaPhase.checking ||
                   (phase == OtaPhase.available && state.otaSource == 'local')) {
                 state.abortOta();

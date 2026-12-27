@@ -136,6 +136,13 @@ void _validateZipDirectory(Uint8List bytes) {
   }
 }
 
+/// 归一化 Release 标签版本（去掉可选的 v/V 前缀）。
+String normalizeFirmwareVersionTag(String tag) {
+  final String trimmed = tag.trim();
+  if (trimmed.startsWith('v') || trimmed.startsWith('V')) return trimmed.substring(1);
+  return trimmed;
+}
+
 /// 解析版本号 `major.minor.patch` 为数值编码（与 manifest.version_code 一致）。
 int firmwareVersionCode(String version) {
   final RegExpMatch? match = RegExp(r'^[vV]?(\d+)\.(\d+)\.(\d+)').firstMatch(version.trim());
@@ -703,6 +710,36 @@ class HttpFirmwareReleaseTransport implements FirmwareReleaseTransport {
   }
 }
 
+/// GitHub Release 最新固件元数据：检查更新阶段只读取标签与资产信息，不下载压缩包。
+class FirmwareReleaseInfo {
+  const FirmwareReleaseInfo({
+    required this.releaseTag,
+    required this.board,
+    required this.version,
+    required this.versionCode,
+    required this.zipAssetName,
+    required this.zipUri,
+    required this.sumsUri,
+    required this.zipSize,
+    required this.changelog,
+  });
+
+  /// Release 原始标签（例如 `v1.2.3`）。
+  final String releaseTag;
+  final String board;
+
+  /// 归一化后的标签版本（去掉可选的 v/V 前缀）。
+  final String version;
+  final int versionCode;
+  final String zipAssetName;
+  final Uri zipUri;
+  final Uri sumsUri;
+
+  /// Release 资产大小（字节，未知为 0）。
+  final int zipSize;
+  final List<String> changelog;
+}
+
 /// GitHub Release 固件查询、下载、解压与两层校验。
 class FirmwareReleaseService {
   FirmwareReleaseService({
@@ -721,16 +758,9 @@ class FirmwareReleaseService {
   /// 验签公钥（默认内置契约公钥；测试可注入测试公钥）。
   final String signingPublicKeyHex;
 
-  /// 查询最新 Release，选择与 [board] 匹配的 zip，完成包级校验、解压并完成固件级校验。
-  ///
-  /// 仅支持仓库最新正式 Release（不做历史版本回溯）：`/releases/latest` 缺少当前板型资产或
-  /// `SHA256SUMS.txt` 时返回 `release_asset_missing` / `checksum_file_missing`。
-  Future<FirmwareReleasePackage> fetchLatestForBoard({
-    required String board,
-    FirmwareDownloadCancelToken? cancelToken,
-    void Function(int received, int? total)? onProgress,
-  }) async {
-    cancelToken?.throwIfCancelled();
+  /// 仅查询最新 Release 的标签与资产元数据（不下载压缩包）：
+  /// 标签版本直接用于与设备当前固件版本比对；资产须与板型及标签版本一致。
+  Future<FirmwareReleaseInfo> fetchLatestReleaseInfo({required String board}) async {
     final String normalizedBoard = board.trim().toLowerCase();
     if (!kFirmwareBoards.contains(normalizedBoard)) {
       throw const FirmwareReleaseException('unsupported_board');
@@ -749,8 +779,15 @@ class FirmwareReleaseService {
       throw const FirmwareReleaseException('invalid_release');
     }
 
-    final String releaseTag = release['tag_name'] is String ? release['tag_name'] as String : '';
+    final String releaseTag = release['tag_name'] is String ? (release['tag_name'] as String).trim() : '';
+    final String tagVersion = normalizeFirmwareVersionTag(releaseTag);
+    final int tagVersionCode = firmwareVersionCode(releaseTag);
+    if (releaseTag.isEmpty || tagVersion.isEmpty || tagVersionCode <= 0) {
+      throw const FirmwareReleaseException('invalid_release');
+    }
+
     final Map<String, Uri> assets = <String, Uri>{};
+    final Map<String, int> assetSizes = <String, int>{};
     final Object? rawAssets = release['assets'];
     if (rawAssets is List) {
       for (final Object? rawAsset in rawAssets) {
@@ -759,7 +796,11 @@ class FirmwareReleaseService {
         final Object? url = rawAsset['browser_download_url'];
         if (name is String && url is String && url.isNotEmpty) {
           final Uri? uri = Uri.tryParse(url);
-          if (uri != null) assets[name] = uri;
+          if (uri != null) {
+            assets[name] = uri;
+            final Object? size = rawAsset['size'];
+            if (size is int && size > 0) assetSizes[name] = size;
+          }
         }
       }
     }
@@ -769,29 +810,45 @@ class FirmwareReleaseService {
     }
 
     String? zipName;
-    int bestCode = -1;
     for (final String name in assets.keys) {
       final RegExpMatch? match = matchFirmwareZipName(name);
       if (match == null || match.group(2) != normalizedBoard) continue;
-      final int code = firmwareVersionCode(match.group(1)!);
-      if (code > bestCode) {
-        bestCode = code;
-        zipName = name;
-      }
+      if (normalizeFirmwareVersionTag(match.group(1)!) != tagVersion) continue;
+      zipName = name;
+      break;
     }
     if (zipName == null) {
       throw const FirmwareReleaseException('release_asset_missing');
     }
-    final Uri zipUri = assets[zipName]!;
 
+    return FirmwareReleaseInfo(
+      releaseTag: releaseTag,
+      board: normalizedBoard,
+      version: tagVersion,
+      versionCode: tagVersionCode,
+      zipAssetName: zipName,
+      zipUri: assets[zipName]!,
+      sumsUri: sumsUri,
+      zipSize: assetSizes[zipName] ?? 0,
+      changelog: parseReleaseChangelog(release['body']),
+    );
+  }
+
+  /// 下载指定 Release 固件压缩包并完成包级校验、解压与签名/镜像级校验。
+  Future<FirmwareReleasePackage> downloadReleasePackage(
+    FirmwareReleaseInfo info, {
+    FirmwareDownloadCancelToken? cancelToken,
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    cancelToken?.throwIfCancelled();
     // 1) 包级校验：下载 zip 后用 release 层 SHA256SUMS.txt 校验。
-    final String sumsText = await _transport.getText(sumsUri);
-    final String? expectedZipHash = parseSha256Sums(sumsText)[zipName];
+    final String sumsText = await _transport.getText(info.sumsUri);
+    final String? expectedZipHash = parseSha256Sums(sumsText)[info.zipAssetName];
     if (expectedZipHash == null) {
       throw const FirmwareReleaseException('package_checksum_missing');
     }
     final Uint8List zipBytes = await _transport.getBytes(
-      zipUri,
+      info.zipUri,
       maxBytes: kMaxFirmwareZipBytes,
       cancelToken: cancelToken,
       onProgress: onProgress,
@@ -805,11 +862,14 @@ class FirmwareReleaseService {
     // 2) 解压 zip，读取 manifest.json 与全部镜像，完成签名/镜像级校验。
     final FirmwareReleasePackage package = unpackFirmwareZip(
       zipBytes,
-      zipName: zipName,
-      expectedBoard: normalizedBoard,
+      zipName: info.zipAssetName,
+      expectedBoard: info.board,
       appVersion: appVersion,
       signingPublicKeyHex: signingPublicKeyHex,
     );
+    if (package.manifest.versionCode != info.versionCode) {
+      throw const FirmwareReleaseException('manifest_version_mismatch');
+    }
     return FirmwareReleasePackage(
       manifest: package.manifest,
       firmware: package.firmware,
@@ -817,9 +877,43 @@ class FirmwareReleaseService {
       partitionTable: package.partitionTable,
       manifestBytes: package.manifestBytes,
       signature: package.signature,
-      releaseTag: releaseTag,
-      zipAssetName: zipName,
+      releaseTag: info.releaseTag,
+      zipAssetName: info.zipAssetName,
       packageSha256: actualZipHash,
     );
   }
+
+  /// 查询最新 Release 并直接下载校验完整固件包（检查 + 下载一步完成）。
+  ///
+  /// 仅支持仓库最新正式 Release（不做历史版本回溯）：`/releases/latest` 缺少当前板型资产或
+  /// `SHA256SUMS.txt` 时返回 `release_asset_missing` / `checksum_file_missing`。
+  Future<FirmwareReleasePackage> fetchLatestForBoard({
+    required String board,
+    FirmwareDownloadCancelToken? cancelToken,
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    final FirmwareReleaseInfo info = await fetchLatestReleaseInfo(board: board);
+    return downloadReleasePackage(info, cancelToken: cancelToken, onProgress: onProgress);
+  }
+}
+
+/// 解析 Release body 为更新日志行（最多 80 行 / 4000 字符）。
+List<String> parseReleaseChangelog(Object? body) {
+  if (body is! String || body.trim().isEmpty) return const <String>[];
+  final List<String> lines = <String>[];
+  int total = 0;
+  for (final String raw in const LineSplitter().convert(body)) {
+    final String line = raw.trim();
+    if (line.isEmpty) continue;
+    if (lines.length >= 80) break;
+    final int remaining = 4000 - total;
+    if (remaining <= 0) break;
+    if (line.length > remaining) {
+      lines.add(line.substring(0, remaining));
+      break;
+    }
+    lines.add(line);
+    total += line.length;
+  }
+  return List<String>.unmodifiable(lines);
 }

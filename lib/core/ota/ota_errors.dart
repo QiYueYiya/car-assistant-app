@@ -9,6 +9,15 @@ class OtaErrorCode {
   static const String invalidZip = 'invalid_zip';
   static const String packageTooLarge = 'package_too_large';
   static const String releaseFailed = 'release_failed';
+  static const String downloadFailed = 'download_failed';
+  static const String invalidRelease = 'invalid_release';
+  static const String releaseNotFound = 'release_not_found';
+  static const String releaseAssetMissing = 'release_asset_missing';
+  static const String checksumFileMissing = 'checksum_file_missing';
+  static const String packageChecksumMissing = 'package_checksum_missing';
+  static const String manifestVersionMismatch = 'manifest_version_mismatch';
+  static const String networkTimeout = 'network_timeout';
+  static const String networkError = 'network_error';
   static const String firmwareMissing = 'firmware_missing';
   static const String bootloaderMissing = 'bootloader_missing';
   static const String partitionTableMissing = 'partition_table_missing';
@@ -42,6 +51,15 @@ const Map<String, String> _otaErrorLabels = <String, String>{
   OtaErrorCode.invalidZip: '固件压缩包已损坏',
   OtaErrorCode.packageTooLarge: '固件包超出大小限制',
   OtaErrorCode.releaseFailed: '检查更新失败',
+  OtaErrorCode.downloadFailed: '固件下载失败',
+  OtaErrorCode.invalidRelease: '固件发布信息无效',
+  OtaErrorCode.releaseNotFound: '未找到固件发布版本',
+  OtaErrorCode.releaseAssetMissing: '发布版本缺少对应固件包',
+  OtaErrorCode.checksumFileMissing: '发布版本缺少校验文件',
+  OtaErrorCode.packageChecksumMissing: '校验文件中缺少固件包记录',
+  OtaErrorCode.manifestVersionMismatch: '固件版本与发布标签不一致',
+  OtaErrorCode.networkTimeout: '网络请求超时',
+  OtaErrorCode.networkError: '网络连接失败',
   OtaErrorCode.firmwareMissing: '固件包缺少固件镜像',
   OtaErrorCode.bootloaderMissing: '固件包缺少引导程序',
   OtaErrorCode.partitionTableMissing: '固件包缺少分区表',
