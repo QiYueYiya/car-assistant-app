@@ -18,6 +18,7 @@ import '../../core/qr/qr_controller.dart';
 import '../../core/state/operation_result.dart';
 import '../../core/update/app_update_controller.dart';
 import '../../core/update/app_update_service.dart';
+import '../../core/usb/usb_flash_controller.dart';
 import '../../core/watch/watch_qr_service.dart';
 import '../../services/ble/byd_ble_client.dart';
 import '../theme/theme_controller.dart';
@@ -83,6 +84,7 @@ class AppState {
       refreshDevice: () => _session.refreshFromDevice(),
     );
     _appUpdate = AppUpdateController(appUpdateService ?? AppUpdateService());
+    _usbFlash = UsbFlashController();
     _session = ConnectionController(
       ble: _ble,
       bleEnabled: bleEnabled,
@@ -113,6 +115,7 @@ class AppState {
   late final BondsController _bonds;
   late final OtaController _ota;
   late final AppUpdateController _appUpdate;
+  late final UsbFlashController _usbFlash;
   late final ConnectionController _session;
   bool _disposed = false;
 
@@ -145,6 +148,7 @@ class AppState {
   AutoController get autoController => _auto;
   OtaController get otaController => _ota;
   AppUpdateController get appUpdateController => _appUpdate;
+  UsbFlashController get usbFlashController => _usbFlash;
   OperationResult get operationResult => _result;
 
   // ---------- 连接与设备信息 ----------
@@ -352,6 +356,7 @@ class AppState {
     _qr.dispose();
     _ota.dispose();
     _appUpdate.dispose();
+    _usbFlash.dispose();
     _auto.dispose();
     _logs.dispose();
     _control.dispose();

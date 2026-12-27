@@ -7,9 +7,10 @@ import '../features/automation/command_page.dart';
 import '../features/system/system_page.dart';
 import '../features/logs/logs_page.dart';
 import '../features/ota/ota_page.dart';
+import '../features/usb/usb_flash_page.dart';
 
 /// 应用内可跳转的页面；页面层只依赖路由表，不直接引用其它 feature 的页面文件。
-enum AppPage { bindingList, automation, command, system, ota, logs, about }
+enum AppPage { bindingList, automation, command, system, ota, logs, about, usbFlash }
 
 Widget buildAppPage(AppPage page) => switch (page) {
       AppPage.bindingList => const BindingListPage(),
@@ -19,6 +20,7 @@ Widget buildAppPage(AppPage page) => switch (page) {
       AppPage.ota => const OtaPage(),
       AppPage.logs => const LogsPage(),
       AppPage.about => const AboutPage(),
+      AppPage.usbFlash => const UsbFlashPage(),
     };
 
 /// 统一的跨页跳转入口。
