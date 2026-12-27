@@ -43,15 +43,12 @@ class BydOp {
   static const int controlAc = 0x0203;
   static const int controlPowerOff = 0x0204;
   static const int controlCloseWindows = 0x0205;
-  static const int controlCancel = 0x0206;
-  static const int controlLockState = 0x0207;
   static const int controlGetResult = 0x0208;
   static const int controlOpenTrunk = 0x0209;
   static const int controlSetStay = 0x020A;
 
   static const int keySetLegacy = 0x0302;
   static const int keySetDk = 0x0303;
-  static const int keySetFamily = 0x0304;
   static const int keyClear = 0x0305;
 
   static const int bleGetStatus = 0x0401;
@@ -60,8 +57,6 @@ class BydOp {
 
   static const int autoGetConfig = 0x0501;
   static const int autoSetConfig = 0x0502;
-  static const int autoReset = 0x0503;
-  static const int autoGetStatus = 0x0504;
 
   static const int logSetLevel = 0x0601;
   static const int logStream = 0x0602;
@@ -74,14 +69,12 @@ class BydOp {
 
   static const int evtControlResult = 0x8001;
   static const int evtControlLockState = 0x8002;
-  static const int evtPhone = 0x8003;
   static const int evtAuto = 0x8004;
   static const int evtLog = 0x8005;
 
   // 0x8102 started；APP 收到后才能发送 OTA_DATA 分片。
   static const int evtOtaStarted = 0x8102;
   static const int evtOtaProgress = 0x8103;
-  static const int evtOtaDone = 0x8104;
   static const int evtOtaError = 0x8105;
   static const int evtOtaAborted = 0x8106;
 }

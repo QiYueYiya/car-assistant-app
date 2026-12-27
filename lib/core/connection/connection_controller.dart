@@ -50,7 +50,7 @@ class ConnectionController extends ChangeNotifier {
   String partition = '';
 
   bool _disposed = false;
-  bool _refreshing = false;
+  Future<void>? _refreshFuture;
   bool _heartbeatBusy = false;
   Timer? _heartbeatTimer;
 
@@ -70,8 +70,8 @@ class ConnectionController extends ChangeNotifier {
       if (ble.deviceMac.isNotEmpty) deviceMac = ble.deviceMac;
       final BydSystemInfo? info = ble.info;
       if (info != null) {
-        if (info.firmwareVersion.isNotEmpty) version = info.firmwareVersion;
-        if (info.partition.isNotEmpty) partition = info.partition;
+        version = info.firmwareVersion;
+        partition = info.partition;
         if (info.deviceName.isNotEmpty) bleName = info.deviceName;
       }
       bonds.rememberFullMac(deviceMac, name: bleName);
@@ -79,12 +79,16 @@ class ConnectionController extends ChangeNotifier {
       result.setResult('OK', null);
       _startHeartbeat();
       unawaited(refreshFromDevice());
+      ota.onDeviceReady();
     } else {
       _heartbeatTimer?.cancel();
       _heartbeatTimer = null;
       control.onDisconnected();
-      // 任何非就绪状态（含异常断连）都立即清空连接态展示，避免卡片残留“已连接”。
+      // 任何非就绪状态（含异常断连）都立即清空连接态展示，避免卡片残留“已连接”；
+      // 同时清掉旧固件版本与分区，避免 OTA 核验误用升级前缓存。
       rssi = null;
+      version = '';
+      partition = '';
       bonds.syncWithConnection(connected: false);
       if (s == BydLinkState.error && reason.isNotEmpty) result.setReason(reason);
     }
@@ -101,8 +105,12 @@ class ConnectionController extends ChangeNotifier {
 
   /// 定期读取 ble.get_status：既刷新信号值，也能在系统未及时上报断连时主动发现链路失效。
   Future<void> _heartbeatTick() async {
-    if (_disposed || !bleConnected || _heartbeatBusy || _refreshing) return;
-    if (ota.phase == OtaPhase.receiving) return;
+    if (_disposed || !bleConnected || _heartbeatBusy || _refreshFuture != null) return;
+    if (ota.phase == OtaPhase.receiving ||
+        ota.phase == OtaPhase.preparing ||
+        ota.phase == OtaPhase.finished) {
+      return;
+    }
     _heartbeatBusy = true;
     try {
       final BydBleStatus status = await ble.readBleStatus(timeout: const Duration(milliseconds: 1500));
@@ -156,7 +164,6 @@ class ConnectionController extends ChangeNotifier {
         break;
       case BydOp.evtOtaStarted:
       case BydOp.evtOtaProgress:
-      case BydOp.evtOtaDone:
       case BydOp.evtOtaError:
       case BydOp.evtOtaAborted:
         ota.onEvent(opcode, tlv);
@@ -166,9 +173,22 @@ class ConnectionController extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshFromDevice() async {
-    if (_refreshing || !bleConnected) return;
-    _refreshing = true;
+  /// 刷新设备状态；并发调用共享同一次刷新 Future，调用方 await 后保证读到最新数据。
+  Future<void> refreshFromDevice() {
+    if (!bleConnected) return Future<void>.value();
+    final Future<void>? running = _refreshFuture;
+    if (running != null) return running;
+    final Future<void> future = _doRefreshFromDevice();
+    _refreshFuture = future;
+    unawaited(future.then<void>((_) {
+      if (identical(_refreshFuture, future)) _refreshFuture = null;
+    }, onError: (Object _, StackTrace _) {
+      if (identical(_refreshFuture, future)) _refreshFuture = null;
+    }));
+    return future;
+  }
+
+  Future<void> _doRefreshFromDevice() async {
     try {
       final BydBleStatus status = await ble.readBleStatus();
       if (status.name.isNotEmpty) bleName = status.name;
@@ -212,8 +232,6 @@ class ConnectionController extends ChangeNotifier {
       logs.addAppLog(level: 'error', tag: 'ble', message: 'refresh failed: $e');
       debugPrint('[ble] refresh failed $e');
       // 状态刷新失败等待下一次事件或重连。
-    } finally {
-      _refreshing = false;
     }
   }
 

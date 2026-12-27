@@ -132,6 +132,10 @@ class _OtaPageState extends State<OtaPage> {
           leading: leadingCancel,
           primary: _OtaButtonSpec(label: '立即升级', onTap: state.startPendingUpdate),
         ),
+      OtaPhase.preparing => _OtaButtonPair(
+          leading: leadingCancel,
+          primary: const _OtaButtonSpec(label: '准备中'),
+        ),
       OtaPhase.receiving => _OtaButtonPair(
           leading: leadingCancel,
           primary: const _OtaButtonSpec(label: '正在升级'),
@@ -189,6 +193,14 @@ class _OtaPageState extends State<OtaPage> {
           coreInset: 24,
           iconSize: 40,
         ),
+      OtaPhase.preparing => const MiuixProgressRing(
+          icon: Icons.hourglass_top_rounded,
+          value: 0.35,
+          size: 160,
+          strokeWidth: 8,
+          coreInset: 24,
+          iconSize: 40,
+        ),
       OtaPhase.receiving => MiuixProgressRing(
           icon: Icons.bolt_rounded,
           value: state.otaProgress,
@@ -222,6 +234,7 @@ class _OtaPageState extends State<OtaPage> {
       OtaPhase.available => state.otaSource == 'local'
           ? (state.otaTargetVersion.isEmpty ? '已选择固件' : '已选择固件 ${state.otaTargetVersion}')
           : (state.otaTargetVersion.isEmpty ? '发现新版本' : '发现新版本 ${state.otaTargetVersion}'),
+      OtaPhase.preparing => '准备升级',
       OtaPhase.receiving => '正在升级',
       OtaPhase.finished => '正在重启',
       OtaPhase.error => '升级失败',
@@ -236,7 +249,8 @@ class _OtaPageState extends State<OtaPage> {
           MiuixSmallTopAppBar(
             title: '固件',
             onBack: () {
-              if (phase == OtaPhase.receiving ||
+              if (phase == OtaPhase.preparing ||
+                  phase == OtaPhase.receiving ||
                   phase == OtaPhase.checking ||
                   (phase == OtaPhase.available && state.otaSource == 'local')) {
                 state.abortOta();

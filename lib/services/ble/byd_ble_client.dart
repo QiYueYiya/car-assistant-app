@@ -31,6 +31,9 @@ class BydBleClient implements BleTransport {
   String deviceName = '';
   @override
   String deviceMac = '';
+  int _readyEpoch = 0;
+  @override
+  int get readyEpoch => _readyEpoch;
 
   @override
   void Function(BydLinkState state, String reason)? onStateChanged;
@@ -152,6 +155,9 @@ class BydBleClient implements BleTransport {
 
   void _setState(BydLinkState next, String reason) {
     if (_disposed) return;
+    if (next == BydLinkState.ready && state != BydLinkState.ready) {
+      _readyEpoch += 1;
+    }
     state = next;
     lastError = reason;
     onStateChanged?.call(next, reason);
@@ -384,7 +390,7 @@ class BydBleClient implements BleTransport {
       // Android 会缓存 GATT 表；固件升级后需清除缓存才能发现新增的 Console/OTA 服务。
       await device.clearGattCache();
     } catch (_) {
-      // iOS 或旧版本不支持时忽略。
+      // 当前平台不支持 clearGattCache 时忽略。
     }
     final List<BluetoothService> services = await device.discoverServices();
     BluetoothCharacteristic? cmd;
@@ -404,7 +410,7 @@ class BydBleClient implements BleTransport {
         }
       }
     }
-    if (cmd == null || evt == null) {
+    if (cmd == null || evt == null || otaCtrl == null || otaData == null) {
       throw const BydBleException('service_missing');
     }
     _cmd = cmd;
@@ -415,13 +421,12 @@ class BydBleClient implements BleTransport {
     _evtSub = evt.onValueReceived.listen((List<int> v) => _onNotification(v, ota: false));
     final bool evtOk = await evt.setNotifyValue(true);
     if (!evtOk) throw const BydBleException('subscribe_failed');
-    if (otaCtrl != null) {
-      _otaSub = otaCtrl.onValueReceived.listen((List<int> v) => _onNotification(v, ota: true));
-      try {
-        await otaCtrl.setNotifyValue(true);
-      } catch (_) {
-        // OTA 订阅失败不阻断主通道，OTA 操作会单独报错。
-      }
+    _otaSub = otaCtrl.onValueReceived.listen((List<int> v) => _onNotification(v, ota: true));
+    try {
+      final bool otaOk = await otaCtrl.setNotifyValue(true);
+      if (!otaOk) throw const BydBleException('subscribe_failed');
+    } catch (_) {
+      throw const BydBleException('subscribe_failed');
     }
 
     _startAssemblerCleanup();
@@ -698,6 +703,18 @@ class BydBleClient implements BleTransport {
     final BydReply r = await request(BydOp.otaInfo, ota: true);
     if (!r.ok) throw BydBleException(r.errorText);
     return BydOtaInfo.fromTlv(r.tlv);
+  }
+
+  @override
+  Future<BydSystemInfo> readSystemInfo({Duration timeout = const Duration(seconds: 5)}) async {
+    final BydReply r = await request(BydOp.systemInfo, timeout: timeout);
+    if (!r.ok) throw BydBleException(r.errorText);
+    final BydSystemInfo parsed = BydSystemInfo.fromTlv(r.tlv);
+    if (parsed.protocolVersion != kBydProtocolVersion) {
+      throw const BydBleException('version_mismatch');
+    }
+    info = parsed;
+    return parsed;
   }
 
   Future<BydBleStatus> pairStart({int windowSeconds = 120}) async {

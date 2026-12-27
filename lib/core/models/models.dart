@@ -2,7 +2,7 @@
 
 enum LockPhase { unknown, unlocked, locked, busy }
 
-enum OtaPhase { idle, checking, available, receiving, finished, error }
+enum OtaPhase { idle, checking, available, preparing, receiving, finished, error }
 
 /// 本地扫描到的蓝牙设备。
 class ScanDevice {

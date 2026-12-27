@@ -32,7 +32,7 @@ class CommandPage extends StatelessWidget {
       selected: selected,
     );
     if (picked == null) return;
-    state.updateAuto(apply(state.autoConfig, picked));
+    state.updateAutoWith((AutoConfig current) => apply(current, picked));
   }
 
   @override

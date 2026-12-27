@@ -9,6 +9,8 @@ abstract class BleTransport {
   BydSystemInfo? get info;
   String get deviceName;
   String get deviceMac;
+  /// 每次 BLE 会话进入 ready 自增，用于确认设备确实经历了重启后的新连接。
+  int get readyEpoch;
 
   set onStateChanged(void Function(BydLinkState state, String reason)? callback);
   set onEvent(void Function(int opcode, TlvReader tlv)? callback);
@@ -40,6 +42,8 @@ abstract class BleTransport {
   Future<BydAutoConfig> readAutoConfig();
   Future<BydOtaInfo> readOtaInfo();
   Future<BydControlResult> readControlResult();
+  /// 直接请求 system.info 获取当前固件版本，不复用连接握手时缓存的信息。
+  Future<BydSystemInfo> readSystemInfo({Duration timeout = const Duration(seconds: 5)});
 
   Future<void> startScan({
     required void Function(List<DiscoveredDevice> devices) onResults,

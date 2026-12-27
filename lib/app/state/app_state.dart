@@ -25,7 +25,7 @@ import '../theme/theme_controller.dart';
 export '../../core/models/models.dart';
 
 /// 应用状态门面与组合根：持有各领域控制器，负责依赖装配、BLE 事件/连接接线、
-/// 系统级操作（重启/恢复出厂）与向后兼容的转发接口。
+/// 系统级操作（重启/恢复出厂）与各领域控制器的转发接口。
 class AppState {
   /// [bleEnabled] 默认开启真实 BLE 连接；测试环境可关闭以避免插件依赖。
   /// [bleClient] 仅测试注入假 BLE 客户端，默认使用真实 [BydBleClient]。
@@ -123,6 +123,7 @@ class AppState {
       _bonds.load(),
       _control.loadStayMinutes(),
       _logs.load(),
+      _ota.restorePendingVerification(),
     ]);
   }
 
@@ -246,11 +247,7 @@ class AppState {
 
   // ---------- 自动化 ----------
   AutoConfig get autoConfig => _auto.config;
-  set autoConfig(AutoConfig value) => _auto.config = value;
   Future<void> updateAutoWith(AutoConfig Function(AutoConfig current) update) => _auto.updateWith(update);
-
-  /// 兼容旧调用：直接提交指定完整配置（同样串行执行）。
-  Future<void> updateAuto(AutoConfig next) => _auto.update(next);
 
   // ---------- 日志 ----------
   List<LogEntry> get logs => _logs.logs;

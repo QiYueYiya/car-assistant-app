@@ -17,6 +17,8 @@ class OtaErrorCode {
   static const String downgradeRejected = 'downgrade_rejected';
   static const String versionNotChanged = 'version_not_changed';
   static const String reconnectTimeout = 'reconnect_timeout';
+  static const String pendingTimeout = 'pending_timeout';
+  static const String invalidSession = 'invalid_session';
   static const String cancelled = 'cancelled';
   static const String otaError = 'ota_error';
 }
@@ -39,6 +41,8 @@ const Map<String, String> _otaErrorLabels = <String, String>{
   OtaErrorCode.downgradeRejected: '云端版本低于设备当前版本，已拒绝降级',
   OtaErrorCode.versionNotChanged: '升级后版本未变化',
   OtaErrorCode.reconnectTimeout: '设备重启后未重新连接',
+  OtaErrorCode.pendingTimeout: '等待设备空闲超时',
+  OtaErrorCode.invalidSession: '升级会话无效',
   OtaErrorCode.cancelled: '已取消',
   OtaErrorCode.otaError: '升级失败',
 };

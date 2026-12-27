@@ -38,9 +38,6 @@ class AutoController extends ChangeNotifier {
     return task;
   }
 
-  /// 兼容旧调用：直接提交指定完整配置（同样串行执行）。
-  Future<void> update(AutoConfig next) => updateWith((_) => next);
-
   Future<void> _submit(AutoConfig Function(AutoConfig current) update) async {
     if (!isConnected()) {
       onResult('not_ready', 'not_ready');

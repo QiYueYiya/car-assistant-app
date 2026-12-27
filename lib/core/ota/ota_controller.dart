@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../ble/ble_transport.dart';
 import '../protocol/byd_models.dart';
@@ -26,7 +28,7 @@ Future<List<int>> computeSha256Bytes(Uint8List data) async {
 }
 
 /// 固件 OTA 状态机：云端 GitHub Release 下载/两层校验、本地 zip 暂存、
-/// 分片写入、应用重启以及回连后的目标版本核验。
+/// 控车占用时排队等待启动、分片写入、应用重启以及回连后的目标版本核验。
 class OtaController extends ChangeNotifier {
   OtaController({
     required this._ble,
@@ -34,6 +36,9 @@ class OtaController extends ChangeNotifier {
     required this._readVersion,
     required this._refreshDevice,
   });
+
+  static const String _pendingVerifyPrefKey = 'ota_pending_verify_v1';
+  static const int _verifyTimeoutSeconds = 40;
 
   final BleTransport _ble;
   final FirmwareReleaseService _release;
@@ -64,10 +69,18 @@ class OtaController extends ChangeNotifier {
   int _lastProgress = 0;
   bool _sending = false;
   bool _started = false;
+  bool _pendingStart = false;
   Completer<void>? _progressWaiter;
-  Timer? _reconnectTimer;
+  Timer? _prepareTimer;
   bool _disposed = false;
   DateTime _lastProgressNotify = DateTime.fromMillisecondsSinceEpoch(0);
+
+  int _startGeneration = 0;
+  int _verifyGeneration = 0;
+  int _readyEpochAtApply = 0;
+  bool _needsVerify = false;
+  bool _hasPersistedVerify = false;
+  bool _verifyLoopActive = false;
 
   int get sessionId => _sessionId;
 
@@ -84,20 +97,96 @@ class OtaController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
+    _startGeneration += 1;
+    _verifyGeneration += 1;
+    _prepareTimer?.cancel();
+    _prepareTimer = null;
     _downloadCancel?.cancel();
     _completeWaiter();
     super.dispose();
   }
 
+  void _cancelPrepareTimer() {
+    _prepareTimer?.cancel();
+    _prepareTimer = null;
+  }
+
+  Future<void> _persistPendingVerify() async {
+    if (_targetVersionCode <= 0) return;
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _pendingVerifyPrefKey,
+        jsonEncode(<String, dynamic>{
+          'version': targetVersion,
+          'code': _targetVersionCode,
+          'source': source,
+        }),
+      );
+    } catch (_) {
+      // 本地存储不可用时忽略，当前进程仍会完成核验。
+    }
+  }
+
+  Future<void> _clearPersistedVerify() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_pendingVerifyPrefKey);
+    } catch (_) {
+      // 忽略存储异常。
+    }
+  }
+
+  /// 恢复上次未完成的升级结果核验记录；等设备连接就绪或已连接时自动核验。
+  Future<void> restorePendingVerification() async {
+    if (_disposed || phase != OtaPhase.idle) return;
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final String? raw = prefs.getString(_pendingVerifyPrefKey);
+      if (raw == null || raw.isEmpty) return;
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final int code = (decoded['code'] as num?)?.toInt() ?? 0;
+      final String version = (decoded['version'] as String?) ?? '';
+      if (code <= 0) return;
+      if (_disposed || phase != OtaPhase.idle) return;
+      source = (decoded['source'] as String?) ?? 'cloud';
+      targetVersion = version;
+      _targetVersionCode = code;
+      _needsVerify = true;
+      _hasPersistedVerify = true;
+      if (_ble.state == BydLinkState.ready) {
+        onDeviceReady();
+      }
+    } catch (_) {
+      // 记录损坏时清理，避免反复失败。
+      unawaited(_clearPersistedVerify());
+    }
+  }
+
+  /// 设备连接就绪时由连接控制器调用：恢复记录的待核验升级在此启动确认。
+  void onDeviceReady() {
+    if (_disposed || !_hasPersistedVerify || phase != OtaPhase.idle) return;
+    if (!_needsVerify || _targetVersionCode <= 0) return;
+    _hasPersistedVerify = false;
+    _cancelPrepareTimer();
+    _verifyGeneration += 1;
+    final int gen = _verifyGeneration;
+    phase = OtaPhase.finished;
+    autoRebooting = false;
+    error = '';
+    _notify();
+    unawaited(_verifyAfterReconnect(gen, requireNewSession: false, timeoutSeconds: _verifyTimeoutSeconds));
+  }
+
   /// 恢复出厂或断开时清理进行中的 OTA 状态。
   void reset() {
     _checkGeneration += 1;
+    _startGeneration += 1;
+    _verifyGeneration += 1;
     _downloadCancel?.cancel();
     _downloadCancel = null;
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
+    _cancelPrepareTimer();
     _completeWaiter();
     _clearPending();
     phase = OtaPhase.idle;
@@ -106,9 +195,13 @@ class OtaController extends ChangeNotifier {
     autoRebooting = false;
     _started = false;
     _sending = false;
+    _pendingStart = false;
+    _needsVerify = false;
+    _hasPersistedVerify = false;
     _sessionId = 0;
     _chunkMax = 0;
     _targetVersionCode = 0;
+    unawaited(_clearPersistedVerify());
     _notify();
   }
 
@@ -123,7 +216,12 @@ class OtaController extends ChangeNotifier {
   }
 
   Future<void> checkCloudUpdate() async {
-    if (phase == OtaPhase.checking || phase == OtaPhase.receiving) return;
+    if (phase == OtaPhase.checking ||
+        phase == OtaPhase.preparing ||
+        phase == OtaPhase.receiving ||
+        phase == OtaPhase.finished) {
+      return;
+    }
     final int generation = ++_checkGeneration;
     _downloadCancel?.cancel();
     final FirmwareDownloadCancelToken cancel = FirmwareDownloadCancelToken();
@@ -140,6 +238,10 @@ class OtaController extends ChangeNotifier {
     _pendingPackage = null;
     _pendingBytes = null;
     _targetVersionCode = 0;
+    _pendingStart = false;
+    _needsVerify = false;
+    _hasPersistedVerify = false;
+    _cancelPrepareTimer();
     _notify();
     if (!_isConnected()) {
       _failCheck(generation, OtaErrorCode.notReady);
@@ -178,6 +280,7 @@ class OtaController extends ChangeNotifier {
         progress = 0;
         downloadProgress = 0;
         _clearPending();
+        unawaited(_clearPersistedVerify());
         _notify();
         return;
       }
@@ -215,7 +318,10 @@ class OtaController extends ChangeNotifier {
   /// 选择本地 GitHub Release zip 后解压并做固件级校验，仅暂存等待用户确认写入。
   void selectLocalFirmware(List<int> zipBytes, {required String name}) {
     _checkGeneration += 1;
+    _startGeneration += 1;
+    _verifyGeneration += 1;
     _downloadCancel?.cancel();
+    _cancelPrepareTimer();
     source = 'local';
     targetVersion = name;
     targetSize = zipBytes.length;
@@ -227,6 +333,12 @@ class OtaController extends ChangeNotifier {
     _pendingPackage = null;
     _pendingBytes = null;
     _targetVersionCode = 0;
+    _pendingStart = false;
+    _needsVerify = false;
+    _hasPersistedVerify = false;
+    _started = false;
+    _chunkMax = 0;
+    _sessionId = 0;
     phase = OtaPhase.error;
 
     final String board = deviceBoard;
@@ -281,8 +393,10 @@ class OtaController extends ChangeNotifier {
   Future<void> startLocalUpdate() async {
     if (source != 'local' ||
         _pendingBytes == null ||
+        phase == OtaPhase.preparing ||
         phase == OtaPhase.receiving ||
-        phase == OtaPhase.checking) {
+        phase == OtaPhase.checking ||
+        phase == OtaPhase.finished) {
       return;
     }
     await _startUpdate('local');
@@ -291,19 +405,34 @@ class OtaController extends ChangeNotifier {
   Future<void> _startUpdate(String src) async {
     final Uint8List? bytes = _pendingBytes;
     if (bytes == null || !(await _verifyPendingIntegrity())) return;
+    _cancelPrepareTimer();
+    _completeWaiter();
+    _startGeneration += 1;
+    _verifyGeneration += 1;
+    final int startGen = _startGeneration;
     source = src;
     error = '';
     autoRebooting = false;
+    _pendingStart = false;
+    _needsVerify = false;
+    _hasPersistedVerify = false;
+    _started = false;
+    _chunkMax = 0;
+    _sessionId = 0;
+    _sent = 0;
+    _lastProgress = 0;
+    _window = 8192;
+    unawaited(_clearPersistedVerify());
     if (!_isConnected()) {
       phase = OtaPhase.error;
       error = OtaErrorCode.notReady;
       _notify();
       return;
     }
-    phase = OtaPhase.receiving;
+    phase = OtaPhase.preparing;
     progress = 0;
     _notify();
-    await _startRealOta(bytes);
+    await _startRealOta(bytes, startGen);
   }
 
   /// 写入前复验 manifest 签名与 firmware.bin 的 size 与 sha256。
@@ -328,11 +457,13 @@ class OtaController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _startRealOta(Uint8List bytes) async {
+  Future<void> _startRealOta(Uint8List bytes, int startGen) async {
     try {
       final List<int> digest = await computeSha256Bytes(bytes);
+      if (_disposed || startGen != _startGeneration) return;
       try {
         final BydOtaInfo info = await _ble.readOtaInfo().timeout(const Duration(seconds: 3));
+        if (_disposed || startGen != _startGeneration) return;
         if (info.maxImageSize > 0 && bytes.length > info.maxImageSize) {
           _failOta('size_out_of_range');
           return;
@@ -341,75 +472,113 @@ class OtaController extends ChangeNotifier {
           _failOta('sha256_unsupported');
           return;
         }
-        if (info.state == 'receiving' || info.state == 'finished') {
+        if (info.state == 'receiving' || info.state == 'finished' || info.state == 'pending') {
           _failOta('ota_busy');
           return;
         }
       } catch (_) {
         // 预检不阻断流程，由 ota.start 返回具体错误原因。
       }
-      _started = false;
-      _chunkMax = 0;
-      _window = 8192;
       final BydReply r = await _requestOtaStart(bytes.length, digest);
+      if (_disposed || startGen != _startGeneration) return;
       if (!r.ok) {
         _failOta(r.errorText);
         return;
       }
-      _sessionId = r.tlv.u32(0x01) ?? 0;
-      _chunkMax = r.tlv.u16(0x03) ?? 0;
+      final String state = r.tlv.string(0x06) ?? '';
+      final int sessionId = r.tlv.u32(0x01) ?? 0;
+      final int chunkMax = r.tlv.u16(0x03) ?? 0;
       final int window = r.tlv.u32(0x04) ?? 0;
       if (window > 0) _window = window;
-      _sent = 0;
-      _lastProgress = 0;
+      if (state == 'pending') {
+        // 固件已受理并排队，等待其发出 evtOtaStarted 后再开始发送分片。
+        _pendingStart = true;
+        _sessionId = 0;
+        _chunkMax = 0;
+        _startPrepareTimer(startGen, r.tlv.u32(0x08) ?? 0);
+        _notify();
+        return;
+      }
+      _pendingStart = false;
+      if (sessionId <= 0) {
+        _failOta(OtaErrorCode.invalidSession);
+        return;
+      }
+      _sessionId = sessionId;
+      if (chunkMax > 0) _chunkMax = chunkMax;
       if (_chunkMax <= 0) {
         _failOta('invalid_chunk');
         return;
       }
-      if (_started) unawaited(_pumpData());
+      if (_started) {
+        _enterReceiving();
+      } else {
+        _notify();
+      }
     } catch (e) {
+      if (_disposed || startGen != _startGeneration) return;
       _failOta(_errText(e));
     }
   }
 
-  Future<BydReply> _requestOtaStart(int size, List<int> digest) async {
-    Future<BydReply> send() => _ble.request(
-          BydOp.otaStart,
-          ota: true,
-          timeout: const Duration(seconds: 8),
-          build: (TlvWriter w) {
-            w.u32(0x01, size);
-            w.bytes(0x02, digest);
-          },
-        );
-    _started = false;
-    BydReply r = await send();
-    if (!r.ok &&
-        (r.errorText == 'control_busy' || r.errorText == 'ota_busy') &&
-        phase == OtaPhase.receiving) {
-      final Completer<void> delay = Completer<void>();
-      Timer(const Duration(milliseconds: 400), () {
-        if (!delay.isCompleted) delay.complete();
-      });
-      await delay.future;
-      if (phase != OtaPhase.receiving) return r;
-      _started = false;
-      r = await send();
+  void _startPrepareTimer(int startGen, int serverTimeoutMs) {
+    _prepareTimer?.cancel();
+    final int waitMs = (serverTimeoutMs > 0 ? serverTimeoutMs : 20000) + 3000;
+    _prepareTimer = Timer(Duration(milliseconds: waitMs), () {
+      if (_disposed || startGen != _startGeneration) return;
+      if (phase == OtaPhase.preparing && _pendingStart) {
+        _pendingStart = false;
+        _failOta('pending_timeout');
+      }
+    });
+  }
+
+  Future<BydReply> _requestOtaStart(int size, List<int> digest) {
+    return _ble.request(
+      BydOp.otaStart,
+      ota: true,
+      timeout: const Duration(seconds: 8),
+      build: (TlvWriter w) {
+        w.u32(0x01, size);
+        w.bytes(0x02, digest);
+      },
+    );
+  }
+
+  void _enterReceiving() {
+    if (_disposed) return;
+    if (phase == OtaPhase.receiving) {
+      _notify();
+      unawaited(_pumpData());
+      return;
     }
-    return r;
+    if (_chunkMax <= 0) {
+      _failOta('invalid_chunk');
+      return;
+    }
+    phase = OtaPhase.receiving;
+    progress = 0;
+    _notify();
+    unawaited(_pumpData());
   }
 
   void onEvent(int opcode, TlvReader tlv) {
     switch (opcode) {
       case BydOp.evtOtaStarted:
+        if (_disposed || (phase != OtaPhase.preparing && phase != OtaPhase.receiving)) break;
         _started = true;
+        _pendingStart = false;
+        _cancelPrepareTimer();
+        final int session = tlv.u32(0x01) ?? 0;
+        if (session > 0) _sessionId = session;
+        final int chunkMax = tlv.u16(0x06) ?? 0;
+        if (chunkMax > 0) _chunkMax = chunkMax;
         final int startedWindow = tlv.u32(0x07) ?? 0;
         if (startedWindow > 0) _window = startedWindow;
-        if (phase != OtaPhase.receiving) break;
-        _notify();
-        unawaited(_pumpData());
+        _enterReceiving();
         break;
       case BydOp.evtOtaProgress:
+        if (_disposed || phase != OtaPhase.receiving) break;
         final int received = tlv.u32(0x03) ?? _sent;
         if (received > _lastProgress) _lastProgress = received;
         final int progressWindow = tlv.u32(0x07) ?? 0;
@@ -424,12 +593,12 @@ class OtaController extends ChangeNotifier {
           _notify();
         }
         break;
-      case BydOp.evtOtaDone:
-        break;
       case BydOp.evtOtaError:
+        if (_disposed || (phase != OtaPhase.preparing && phase != OtaPhase.receiving)) break;
         _failOta(tlv.string(0x09) ?? OtaErrorCode.otaError);
         break;
       case BydOp.evtOtaAborted:
+        if (_disposed || (phase != OtaPhase.preparing && phase != OtaPhase.receiving)) break;
         _failOta(tlv.string(0x09) ?? 'aborted');
         break;
       default:
@@ -486,8 +655,10 @@ class OtaController extends ChangeNotifier {
           return;
         }
         progress = 1;
+        _needsVerify = true;
         phase = OtaPhase.finished;
         _notify();
+        unawaited(_persistPendingVerify());
         unawaited(applyOta());
       }
     } catch (e) {
@@ -525,6 +696,9 @@ class OtaController extends ChangeNotifier {
 
   void _failOta(String reason) {
     _completeWaiter();
+    _cancelPrepareTimer();
+    _pendingStart = false;
+    _startGeneration += 1;
     autoRebooting = false;
     phase = OtaPhase.error;
     error = reason.isEmpty ? OtaErrorCode.otaError : reason;
@@ -535,6 +709,40 @@ class OtaController extends ChangeNotifier {
 
   Future<void> retryOta() async {
     if (phase != OtaPhase.error) return;
+    if (_needsVerify && _targetVersionCode > 0) {
+      if (_isConnected()) {
+        try {
+          final BydSystemInfo info = await _ble.readSystemInfo(timeout: const Duration(seconds: 4));
+          if (_versionMatches(info.firmwareVersion)) {
+            await _completeVerificationSuccess();
+            return;
+          }
+        } catch (_) {
+          // 读取失败时继续尝试核验或重新升级。
+        }
+        if (_pendingPackage != null && _pendingBytes != null) {
+          await _startUpdate(source == 'local' ? 'local' : 'cloud');
+        } else {
+          _needsVerify = false;
+          _targetVersionCode = 0;
+          targetVersion = '';
+          unawaited(_clearPersistedVerify());
+          phase = OtaPhase.idle;
+          _clearPending();
+          _notify();
+          await checkCloudUpdate();
+        }
+        return;
+      }
+      _verifyGeneration += 1;
+      final int gen = _verifyGeneration;
+      phase = OtaPhase.finished;
+      autoRebooting = false;
+      error = '';
+      _notify();
+      await _verifyAfterReconnect(gen, requireNewSession: false, timeoutSeconds: 15);
+      return;
+    }
     if (source == 'local' && _pendingBytes != null) {
       await startLocalUpdate();
       return;
@@ -548,30 +756,40 @@ class OtaController extends ChangeNotifier {
 
   Future<void> abortOta() async {
     _checkGeneration += 1;
+    _startGeneration += 1;
+    _verifyGeneration += 1;
     _downloadCancel?.cancel();
     _downloadCancel = null;
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
+    _cancelPrepareTimer();
     final int sessionId = _sessionId;
+    final bool hadQueuedStart = _pendingStart || (phase == OtaPhase.preparing && _sessionId == 0);
+    final bool shouldAbortRemote =
+        sessionId != 0 || hadQueuedStart || phase == OtaPhase.receiving || phase == OtaPhase.finished;
     phase = OtaPhase.idle;
     progress = 0;
     downloadProgress = 0;
     autoRebooting = false;
     _started = false;
     _sending = false;
+    _pendingStart = false;
+    _needsVerify = false;
+    _hasPersistedVerify = false;
     _sessionId = 0;
     _chunkMax = 0;
     _clearPending();
     _targetVersionCode = 0;
     _completeWaiter();
+    unawaited(_clearPersistedVerify());
     _notify();
-    if (sessionId != 0) {
+    if (shouldAbortRemote) {
       try {
         await _ble.request(
           BydOp.otaAbort,
           ota: true,
           timeout: const Duration(seconds: 4),
-          build: (TlvWriter w) => w.u32(0x01, sessionId),
+          build: (TlvWriter w) {
+            if (sessionId != 0) w.u32(0x01, sessionId);
+          },
         );
       } catch (_) {
         // 断连或超时按已取消处理。
@@ -579,11 +797,50 @@ class OtaController extends ChangeNotifier {
     }
   }
 
-  /// 升级成功后自动调用：下发 ota.apply，设备约 300 ms 后自行重启。
+  bool _versionMatches(String firmwareVersion) {
+    final String value = firmwareVersion.trim();
+    if (value.isEmpty) return false;
+    final int code = firmwareVersionCode(value);
+    if (_targetVersionCode > 0) return code == _targetVersionCode;
+    return targetVersion.isNotEmpty && value == targetVersion;
+  }
+
+  Future<void> _completeVerificationSuccess() async {
+    if (_disposed) return;
+    _cancelPrepareTimer();
+    _completeWaiter();
+    phase = OtaPhase.idle;
+    progress = 0;
+    downloadProgress = 0;
+    autoRebooting = false;
+    _started = false;
+    _pendingStart = false;
+    _needsVerify = false;
+    _hasPersistedVerify = false;
+    _sessionId = 0;
+    _chunkMax = 0;
+    _clearPending();
+    _targetVersionCode = 0;
+    try {
+      await _refreshDevice();
+    } catch (_) {
+      // 刷新设备信息失败不影响升级成功判定。
+    }
+    if (_disposed) return;
+    await _clearPersistedVerify();
+    _notify();
+  }
+
+  /// 升级成功后自动调用：下发 ota.apply，设备延时重启后核验新版本。
   Future<void> applyOta() async {
     if (phase != OtaPhase.finished || autoRebooting) return;
     autoRebooting = true;
+    _needsVerify = true;
+    _readyEpochAtApply = _ble.readyEpoch;
+    _verifyGeneration += 1;
+    final int gen = _verifyGeneration;
     _notify();
+    String explicitError = '';
     try {
       final BydReply r = await _ble.request(
         BydOp.otaApply,
@@ -592,65 +849,111 @@ class OtaController extends ChangeNotifier {
         build: (TlvWriter w) => w.u32(0x01, _sessionId),
       );
       if (!r.ok) {
-        _failOta(r.errorText);
-        return;
+        // reboot_pending 表示此前 apply 已受理，按已应用处理，继续核验版本。
+        if (r.errorText != 'reboot_pending') explicitError = r.errorText;
       }
-    } catch (e) {
-      _failOta(_errText(e));
-      return;
-    }
-    autoRebooting = false;
-    _notify();
-    _scheduleReconnect();
-  }
-
-  void _scheduleReconnect() {
-    _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 3), () async {
-      await _verifyAfterReconnect();
-    });
-  }
-
-  /// 回连后必须读取到目标版本才算升级成功，否则进入 error。
-  Future<void> _verifyAfterReconnect() async {
-    if (_disposed) return;
-    bool ready = _isConnected();
-    for (int attempt = 0; attempt < 5 && !ready; attempt++) {
-      try {
-        await _ble.reconnectNow();
-      } catch (_) {
-        // 继续重试。
-      }
-      if (_disposed) return;
-      ready = _isConnected();
-      if (!ready) {
-        await Future<void>.delayed(const Duration(milliseconds: 1500));
-        if (_disposed) return;
-      }
-    }
-    if (!ready) {
-      _failOta(OtaErrorCode.reconnectTimeout);
-      return;
-    }
-    try {
-      await _refreshDevice();
     } catch (_) {
-      // 刷新失败仍尝试比较版本。
+      // 响应可能因设备重启丢失，不直接判失败，交给版本核验确认结果。
     }
-    if (_disposed) return;
-    final int actualCode = firmwareVersionCode(_readVersion());
-    if (_targetVersionCode > 0 && actualCode != _targetVersionCode) {
-      _failOta(OtaErrorCode.versionNotChanged);
+    if (_disposed || gen != _verifyGeneration) return;
+    if (explicitError.isNotEmpty) {
+      autoRebooting = false;
+      _needsVerify = false;
+      unawaited(_clearPersistedVerify());
+      _failOta(explicitError);
       return;
     }
-    phase = OtaPhase.idle;
-    progress = 0;
-    downloadProgress = 0;
     autoRebooting = false;
-    _started = false;
-    _sessionId = 0;
-    _clearPending();
-    _targetVersionCode = 0;
     _notify();
+    await _verifyAfterReconnect(gen, requireNewSession: true, timeoutSeconds: _verifyTimeoutSeconds);
+  }
+
+  /// 重启后必须在新会话中读取到目标版本才算升级成功。
+  Future<bool> _verifyAfterReconnect(
+    int gen, {
+    bool requireNewSession = true,
+    int timeoutSeconds = _verifyTimeoutSeconds,
+  }) async {
+    if (_disposed || gen != _verifyGeneration || phase != OtaPhase.finished) return false;
+    if (_verifyLoopActive) return false;
+    _verifyLoopActive = true;
+    try {
+      if (requireNewSession) {
+        // 给设备重启留出时间；若旧 GATT 连接仍未断开则主动丢弃，避免读取旧版本。
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        if (_disposed || gen != _verifyGeneration || phase != OtaPhase.finished) return false;
+        if (_ble.state == BydLinkState.ready && _ble.readyEpoch <= _readyEpochAtApply) {
+          try {
+            _ble.markDisconnected('ota_reboot');
+          } catch (_) {
+            // 忽略主动断连异常。
+          }
+        }
+      }
+      final Stopwatch elapsed = Stopwatch()..start();
+      int freshMismatch = 0;
+      bool sawNewSession = !requireNewSession;
+      const List<int> retryDelaysMs = <int>[800, 1200, 1600, 2000, 2500];
+      int attempt = 0;
+      while (!_disposed && gen == _verifyGeneration && phase == OtaPhase.finished) {
+        if (_ble.state == BydLinkState.ready) {
+          if (requireNewSession && _ble.readyEpoch <= _readyEpochAtApply) {
+            // 仍是升级前的旧会话：强制断开后重连。
+            try {
+              _ble.markDisconnected('ota_reboot');
+            } catch (_) {
+              // 忽略。
+            }
+          } else {
+            if (_ble.readyEpoch > _readyEpochAtApply) sawNewSession = true;
+            try {
+              final BydSystemInfo info = await _ble.readSystemInfo(timeout: const Duration(seconds: 4));
+              if (_disposed || gen != _verifyGeneration || phase != OtaPhase.finished) return false;
+              if (_versionMatches(info.firmwareVersion)) {
+                await _completeVerificationSuccess();
+                return true;
+              }
+              freshMismatch += 1;
+              if (!requireNewSession && freshMismatch >= 2) {
+                _failVerify(gen, OtaErrorCode.versionNotChanged);
+                return false;
+              }
+              if (sawNewSession && freshMismatch >= 3) {
+                _failVerify(gen, OtaErrorCode.versionNotChanged);
+                return false;
+              }
+            } catch (_) {
+              // 读取失败通常因设备正在重启，继续重连核验。
+            }
+          }
+        } else {
+          try {
+            await _ble.reconnectNow();
+          } catch (_) {
+            // 继续下一轮重试。
+          }
+          if (_disposed || gen != _verifyGeneration || phase != OtaPhase.finished) return false;
+          if (_ble.state == BydLinkState.ready) {
+            continue;
+          }
+        }
+        if (elapsed.elapsedMilliseconds >= timeoutSeconds * 1000) {
+          _failVerify(gen, sawNewSession ? OtaErrorCode.versionNotChanged : OtaErrorCode.reconnectTimeout);
+          return false;
+        }
+        final int delayMs = retryDelaysMs[attempt < retryDelaysMs.length ? attempt : retryDelaysMs.length - 1];
+        attempt += 1;
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
+      }
+      return false;
+    } finally {
+      _verifyLoopActive = false;
+    }
+  }
+
+  void _failVerify(int gen, String reason) {
+    if (_disposed || gen != _verifyGeneration || phase != OtaPhase.finished) return;
+    // 保留待核验记录与标志，支持重试或 APP 重启后继续确认。
+    _failOta(reason);
   }
 }
