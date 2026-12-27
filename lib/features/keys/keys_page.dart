@@ -83,7 +83,7 @@ class _KeysPageState extends State<KeysPage> {
     }
     await state.uploadKeyToDevice(edited);
     if (context.mounted) {
-      showMiuixSnackBar(context, state.lastResult.isEmpty ? 'OK' : state.lastResult);
+      showMiuixSnackBar(context, actionResultText(state.lastResult, fallback: '写入失败，请重试'));
     }
   }
 
@@ -96,7 +96,9 @@ class _KeysPageState extends State<KeysPage> {
     );
     if (ok == true) {
       await state.deleteSavedKey(record);
-      if (context.mounted) showMiuixSnackBar(context, state.lastResult.isEmpty ? 'OK' : state.lastResult);
+      if (context.mounted) {
+        showMiuixSnackBar(context, actionResultText(state.lastResult, fallback: '删除失败，请重试'));
+      }
     }
   }
 
@@ -277,7 +279,7 @@ class _KeysPageState extends State<KeysPage> {
                         if (context.mounted) {
                           showMiuixSnackBar(
                             context,
-                            done ? 'OK' : (state.lastResult.isEmpty ? '失败' : state.lastResult),
+                            done ? '操作成功' : actionResultText(state.lastResult, fallback: '操作失败，请重试'),
                           );
                         }
                       }

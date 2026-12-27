@@ -66,7 +66,7 @@ class SystemPage extends StatelessWidget {
       if (context.mounted) {
         showMiuixSnackBar(
           context,
-          state.lastResult.isEmpty ? 'OK' : state.lastResult,
+          actionResultText(state.lastResult, fallback: '操作失败，请重试'),
         );
       }
     }
@@ -82,7 +82,7 @@ class SystemPage extends StatelessWidget {
       if (context.mounted) {
         showMiuixSnackBar(
           context,
-          state.lastResult.isEmpty ? 'OK' : state.lastResult,
+          actionResultText(state.lastResult, fallback: '操作失败，请重试'),
         );
       }
     }

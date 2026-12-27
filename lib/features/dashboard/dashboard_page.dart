@@ -23,14 +23,7 @@ class DashboardPage extends StatelessWidget {
     return '${two(m)}:${two(s)}';
   }
 
-  String _stayErrorText(String code) => switch (code) {
-        'invalid_stay_minutes' => '驻留时长无效',
-        'busy' => '设备忙碌，请稍后再试',
-        'not_ready' => '设备未就绪',
-        'ota_busy' => 'OTA 升级中，暂不可用',
-        '' => '操作失败',
-        _ => code,
-      };
+  String _stayErrorText(String code) => userErrorText(code, fallback: '操作失败，请重试');
 
   Future<void> _pickStay(BuildContext context, AppState state) async {
     if (state.stayActive) {

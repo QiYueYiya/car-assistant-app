@@ -90,14 +90,14 @@ class _OtaPageState extends State<OtaPage> {
       if (file == null) return;
       // 部分 Android 文件管理器会忽略扩展名过滤，读取前再做一次后缀校验。
       if (!isLocalFirmwareName(file.name)) {
-        if (context.mounted) showMiuixSnackBar(context, 'invalid_package');
+        if (context.mounted) showMiuixSnackBar(context, otaErrorLabel(OtaErrorCode.invalidPackage));
         return;
       }
       final List<int> bytes = await file.readAsBytes();
       if (!context.mounted) return;
       state.selectLocalFirmware(bytes, name: file.name);
     } catch (_) {
-      if (context.mounted) showMiuixSnackBar(context, 'invalid_package');
+      if (context.mounted) showMiuixSnackBar(context, otaErrorLabel(OtaErrorCode.invalidPackage));
     }
   }
 

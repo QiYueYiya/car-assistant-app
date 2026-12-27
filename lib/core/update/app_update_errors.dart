@@ -17,7 +17,7 @@ String appUpdateErrorLabel(String code) {
   if (code.startsWith('http_')) {
     final String status = code.substring(5);
     if (status == '403') return '检查更新失败（访问频率受限，请稍后重试）';
-    return '检查更新失败（HTTP $status）';
+    return '检查更新失败（服务器错误码 $status）';
   }
   return switch (code) {
     AppUpdateErrorCode.invalidRepository => '更新仓库配置无效',

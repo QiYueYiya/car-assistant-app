@@ -475,13 +475,13 @@ class WatchApiClient {
       }
       final String text = await utf8.decodeStream(resp).timeout(defaultTimeout);
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        throw WatchApiError('云端接口返回 HTTP ${resp.statusCode}');
+        throw WatchApiError('云端接口请求失败（状态码 ${resp.statusCode}）');
       }
       return text;
     } on WatchApiError {
       rethrow;
     } catch (e) {
-      throw WatchApiError('请求比亚迪云端失败：$e');
+      throw WatchApiError('请求比亚迪云端失败，请检查网络后重试');
     }
   }
 
@@ -533,7 +533,10 @@ class WatchApiClient {
     final String code = codeDyn == null ? '' : '$codeDyn';
     if (code.isNotEmpty && code != '0') {
       final String msg = '${res['message'] ?? ''}';
-      throw WatchApiError('云端拒绝（code=$code${msg.isNotEmpty ? '：${msg.length > 80 ? msg.substring(0, 80) : msg}' : ''}）');
+      final bool chineseMsg = RegExp(r'[\u4e00-\u9fff]').hasMatch(msg);
+      final String suffix =
+          chineseMsg && msg.isNotEmpty ? '：${msg.length > 80 ? msg.substring(0, 80) : msg}' : '';
+      throw WatchApiError('云端授权失败（错误码 $code$suffix）');
     }
     final String? rd = _firstStr(res, <String>['respondData']);
     if (rd == null || rd.isEmpty) return <String, dynamic>{};

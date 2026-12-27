@@ -1,4 +1,6 @@
-/// OTA 稳定错误码与中文文案映射（供状态层、页面与测试统一引用）。
+import '../models/models.dart';
+
+// OTA 稳定错误码与中文文案映射（供状态层、页面与测试统一引用）。
 class OtaErrorCode {
   static const String notReady = 'not_ready';
   static const String deviceTypeUnknown = 'device_type_unknown';
@@ -47,5 +49,10 @@ const Map<String, String> _otaErrorLabels = <String, String>{
   OtaErrorCode.otaError: '升级失败',
 };
 
-/// 将 OTA 错误码翻译为中文提示；未知错误码原样返回。
-String otaErrorLabel(String code) => _otaErrorLabels[code] ?? code;
+/// 将 OTA 错误码翻译为中文提示；未知错误码统一回落中文，不直接显示英文码。
+String otaErrorLabel(String code) {
+  final String key = code.trim().toLowerCase();
+  return _otaErrorLabels[key] ??
+      _otaErrorLabels[code] ??
+      userErrorText(code, fallback: '升级失败，请重试');
+}

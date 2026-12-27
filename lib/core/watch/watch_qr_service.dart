@@ -467,7 +467,7 @@ class WatchQrServiceImpl implements WatchQrService {
         templatesJson: templates,
       );
       final String err = chan.selftest();
-      if (err.isNotEmpty) throw WatchApiError('加密通道自检失败：$err');
+      if (err.isNotEmpty) throw WatchApiError('加密通道自检失败，请重试');
       return chan;
     } catch (_) {
       _channelFuture = null;
@@ -509,7 +509,7 @@ class WatchQrServiceImpl implements WatchQrService {
     _listener?.onStatus(message, error);
   }
 
-  String _errText(Object e) => e is WatchApiError ? e.message : '$e';
+  String _errText(Object e) => e is WatchApiError ? e.message : '操作失败，请稍后重试';
 
   Future<void> _sleep(Duration duration, int gen) async {
     if (!_isCurrent(gen)) return;

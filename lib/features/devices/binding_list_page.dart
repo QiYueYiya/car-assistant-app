@@ -180,7 +180,7 @@ class _BindingListPageState extends State<BindingListPage> with WidgetsBindingOb
     if (!mounted || action == null) return;
     if (action == 'save') {
       // 名称已由抽屉内保存处理；这里仅提示保存成功。
-      showMiuixSnackBar(context, state.lastResult.isEmpty ? 'OK' : state.lastResult);
+      showMiuixSnackBar(context, actionResultText(state.lastResult, fallback: '保存失败，请重试'));
       return;
     }
     if (action == 'delete') {
