@@ -124,6 +124,15 @@ class DevicesPage extends StatelessWidget {
                 child: Column(
                   children: <Widget>[
                     MiuixArrowPreference(
+                      title: 'USB 刷写',
+                      icon: Icons.usb_rounded,
+                      iconForeground: colors.teal,
+                      iconBackground: colors.tealContainer,
+                      value: 'OTG 直刷固件',
+                      onTap: () => pushAppPage(context, AppPage.usbFlash),
+                    ),
+                    const MiuixDivider(indent: 64),
+                    MiuixArrowPreference(
                       title: '固件',
                       icon: Icons.memory_rounded,
                       iconForeground: colors.teal,
@@ -179,16 +188,6 @@ class DevicesPage extends StatelessWidget {
                       ),
                     ),
                   ],
-                ),
-              ),
-              MiuixCard(
-                child: MiuixArrowPreference(
-                  title: 'USB 刷写',
-                  icon: Icons.usb_rounded,
-                  iconForeground: colors.teal,
-                  iconBackground: colors.tealContainer,
-                  value: 'OTG 直刷固件',
-                  onTap: () => pushAppPage(context, AppPage.usbFlash),
                 ),
               ),
               MiuixCard(

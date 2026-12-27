@@ -102,6 +102,19 @@ class UsbFlashProgress {
   }
 }
 
+/// 待写入 Flash 的单个镜像（名称、偏移与字节内容）。
+class UsbFlashImage {
+  const UsbFlashImage({
+    required this.name,
+    required this.address,
+    required this.bytes,
+  });
+
+  final String name;
+  final int address;
+  final Uint8List bytes;
+}
+
 /// 平台通道抽象，便于测试注入。
 abstract class UsbFlashTransport {
   Future<bool> hasUsbHost();
@@ -110,12 +123,15 @@ abstract class UsbFlashTransport {
 
   Future<UsbChipInfo> detectChip(String deviceId);
 
+  Future<String?> consumeAttachedDevice();
+
   Future<void> flash({
     required String deviceId,
     required String chip,
-    required String imageName,
-    required int address,
-    required Uint8List bytes,
+    required List<UsbFlashImage> images,
+    required String flashMode,
+    required String flashFreq,
+    required String flashSize,
   });
 
   Future<void> cancelFlash();
@@ -171,19 +187,38 @@ class MethodChannelUsbFlashTransport implements UsbFlashTransport {
   }
 
   @override
+  Future<String?> consumeAttachedDevice() async {
+    try {
+      final Object? id = await _invoke<Object?>('consumeAttachedDevice');
+      return id is String && id.isNotEmpty ? id : null;
+    } on UsbFlashException {
+      return null;
+    }
+  }
+
+  @override
   Future<void> flash({
     required String deviceId,
     required String chip,
-    required String imageName,
-    required int address,
-    required Uint8List bytes,
+    required List<UsbFlashImage> images,
+    required String flashMode,
+    required String flashFreq,
+    required String flashSize,
   }) async {
     await _invoke<Object?>('flash', <String, Object?>{
       'deviceId': deviceId,
       'chip': chip,
-      'imageName': imageName,
-      'address': address,
-      'bytes': bytes,
+      'flashMode': flashMode,
+      'flashFreq': flashFreq,
+      'flashSize': flashSize,
+      'images': <Map<String, Object?>>[
+        for (final UsbFlashImage image in images)
+          <String, Object?>{
+            'name': image.name,
+            'address': image.address,
+            'bytes': image.bytes,
+          },
+      ],
     });
   }
 

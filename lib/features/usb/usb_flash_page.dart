@@ -16,8 +16,7 @@ import '../../shared/widgets/miuix/miuix_navigation.dart';
 import '../../shared/widgets/miuix/miuix_overlays.dart';
 import '../../shared/widgets/miuix/miuix_pressable.dart';
 
-/// USB 刷写页：OTG 直连 ESP32-C3/S3，检测芯片后用签名固件 ZIP 写入 app 分区。
-/// 不依赖蓝牙连接，入口在设备页。
+/// USB 刷写页：插入设备自动接管并检测芯片，选择签名固件 ZIP 后写入 app 分区。
 class UsbFlashPage extends StatefulWidget {
   const UsbFlashPage({super.key});
 
@@ -26,19 +25,28 @@ class UsbFlashPage extends StatefulWidget {
 }
 
 class _UsbFlashPageState extends State<UsbFlashPage> {
+  late final UsbFlashController _controller;
   bool _showLogs = false;
 
   @override
   void initState() {
     super.initState();
+    _controller = AppScope.read(context).usbFlashController;
+    _controller.setPageVisible(true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      AppScope.read(context).usbFlashController.refreshDevices();
+      _controller.refreshDevices();
     });
   }
 
-  Future<void> _pickFirmware(BuildContext context, UsbFlashController controller) async {
-    if (!controller.hasChip) {
+  @override
+  void dispose() {
+    _controller.setPageVisible(false);
+    super.dispose();
+  }
+
+  Future<void> _pickFirmware() async {
+    if (!_controller.hasChip) {
       showMiuixSnackBar(context, usbFlashErrorLabel('no_chip'));
       return;
     }
@@ -49,16 +57,16 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
       );
       if (file == null) return;
       if (!isLocalFirmwareName(file.name)) {
-        if (context.mounted) showMiuixSnackBar(context, usbFlashErrorLabel('invalid_package_name'));
+        if (mounted) showMiuixSnackBar(context, usbFlashErrorLabel('invalid_package_name'));
         return;
       }
       final List<int> bytes = await file.readAsBytes();
-      if (!context.mounted) return;
-      controller.selectFirmwareZip(bytes, name: file.name);
-      final String error = controller.errorText;
+      if (!mounted) return;
+      _controller.selectFirmwareZip(bytes, name: file.name);
+      final String error = _controller.errorText;
       if (error.isNotEmpty) showMiuixSnackBar(context, error);
     } catch (_) {
-      if (context.mounted) showMiuixSnackBar(context, usbFlashErrorLabel('invalid_package'));
+      if (mounted) showMiuixSnackBar(context, usbFlashErrorLabel('invalid_package'));
     }
   }
 
@@ -71,16 +79,15 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
 
   @override
   Widget build(BuildContext context) {
-    final AppState state = AppScope.read(context);
-    final UsbFlashController controller = state.usbFlashController;
     return ListenableBuilder(
-      listenable: controller,
-      builder: (BuildContext context, Widget? _) => _buildPage(context, controller),
+      listenable: _controller,
+      builder: (BuildContext context, Widget? _) => _buildPage(context),
     );
   }
 
-  Widget _buildPage(BuildContext context, UsbFlashController controller) {
+  Widget _buildPage(BuildContext context) {
     final colors = context.colors;
+    final UsbFlashController controller = _controller;
     final UsbFlashStage stage = controller.stage;
     final bool flashing = stage == UsbFlashStage.flashing;
     final bool detecting = stage == UsbFlashStage.detecting;
@@ -133,11 +140,13 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
     };
 
     final String statusTitle = switch (stage) {
-      UsbFlashStage.idle => controller.hasFirmware ? '准备刷写' : '等待连接与选择固件',
-      UsbFlashStage.detecting => '检测芯片中',
-      UsbFlashStage.flashing => '正在刷写',
+      UsbFlashStage.idle => controller.hasFirmware
+          ? '准备刷写'
+          : (controller.hasChip ? '选择固件' : '等待设备'),
+      UsbFlashStage.detecting => '检测中',
+      UsbFlashStage.flashing => '刷写中',
       UsbFlashStage.success => '刷写完成',
-      UsbFlashStage.error => '操作失败',
+      UsbFlashStage.error => '刷写失败',
     };
 
     final String primaryLabel = switch (stage) {
@@ -161,10 +170,7 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
             MiuixSmallTopAppBar(
               title: 'USB 刷写',
               onBack: () {
-                if (busy) {
-                  showMiuixSnackBar(context, '正在处理中，请等待完成或取消。');
-                  return;
-                }
+                if (busy) return;
                 Navigator.of(context).pop();
               },
             ),
@@ -177,124 +183,6 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
                   16,
                 ),
                 children: <Widget>[
-                  MiuixCard(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
-                      child: Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Text(
-                                  '1. 连接 USB 设备',
-                                  style: context.type.subtitle.copyWith(color: colors.textSecondary),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '用 OTG 数据线连接 ESP32-C3 / ESP32-S3 的原生 USB 或串口芯片（CH340、CP2102、FTDI）。',
-                                  style: context.type.footnote1.copyWith(color: colors.textTertiary),
-                                ),
-                              ],
-                            ),
-                          ),
-                          MiuixIconButton(
-                            icon: Icons.refresh_rounded,
-                            tooltip: '刷新 USB 设备',
-                            onTap: busy || controller.loadingDevices ? null : controller.refreshDevices,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  MiuixCard(
-                    child: Column(
-                      children: <Widget>[
-                        if (!controller.usbHostAvailable)
-                          _noticeRow(
-                            context,
-                            icon: Icons.usb_off_rounded,
-                            text: '当前设备不支持 USB OTG 主机模式。',
-                          )
-                        else if (controller.loadingDevices && controller.devices.isEmpty)
-                          _noticeRow(
-                            context,
-                            icon: Icons.usb_rounded,
-                            text: '正在扫描 USB 设备…',
-                          )
-                        else if (controller.devices.isEmpty)
-                          _noticeRow(
-                            context,
-                            icon: Icons.usb_rounded,
-                            text: '未检测到 USB 串口设备，请插入 OTG 数据线后点击刷新。',
-                          )
-                        else
-                          for (int i = 0; i < controller.devices.length; i++) ...<Widget>[
-                            if (i > 0) const MiuixDivider(),
-                            _deviceRow(context, controller, controller.devices[i], busy),
-                          ],
-                        const MiuixDivider(),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              MiuixButton(
-                                label: detecting ? '正在检测芯片…' : '检测芯片',
-                                variant: MiuixButtonVariant.secondary,
-                                onTap: busy || controller.selectedDeviceId.isEmpty
-                                    ? null
-                                    : controller.detectChip,
-                              ),
-                              if (chip != null) ...<Widget>[
-                                const SizedBox(height: 10),
-                                _chipSummary(context, chip),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  MiuixCard(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          Text(
-                            '2. 选择固件包',
-                            style: context.type.subtitle.copyWith(color: colors.textSecondary),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '选择与芯片匹配的固件 ZIP（car-assistant-firmware-v版本-板型.zip，含 manifest.json、manifest.sig 与 firmware.bin）。'
-                            '校验签名与 SHA-256 后写入 app 分区（0x10000），保留引导程序与设备配置。',
-                            style: context.type.footnote1.copyWith(color: colors.textTertiary),
-                          ),
-                          const SizedBox(height: 12),
-                          MiuixButton(
-                            label: controller.hasFirmware ? '重新选择固件包' : '选择固件包 ZIP',
-                            variant: MiuixButtonVariant.secondary,
-                            onTap: busy || !controller.hasChip
-                                ? null
-                                : () => _pickFirmware(context, controller),
-                          ),
-                          if (!controller.hasChip) ...<Widget>[
-                            const SizedBox(height: 8),
-                            Text(
-                              '请先完成芯片检测，再选择对应板型的固件包。',
-                              style: context.type.footnote1.copyWith(color: colors.textTertiary),
-                            ),
-                          ],
-                          if (manifest != null) ...<Widget>[
-                            const SizedBox(height: 10),
-                            _firmwareSummary(context, manifest, controller.firmwareName),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
                   MiuixCard(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
@@ -371,6 +259,87 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
                       ),
                     ),
                   ),
+                  MiuixCard(
+                    child: Column(
+                      children: <Widget>[
+                        if (!controller.usbHostAvailable)
+                          _noticeRow(context, Icons.usb_off_rounded, '当前设备不支持 USB OTG 主机模式。')
+                        else if (controller.devices.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: Text(
+                                    '未检测到 USB 设备',
+                                    style: context.type.footnote1.copyWith(color: colors.textSecondary),
+                                  ),
+                                ),
+                                MiuixIconButton(
+                                  icon: Icons.refresh_rounded,
+                                  tooltip: '刷新 USB 设备',
+                                  onTap: busy || controller.loadingDevices ? null : controller.refreshDevices,
+                                ),
+                              ],
+                            ),
+                          )
+                        else ...<Widget>[
+                          for (int i = 0; i < controller.devices.length; i++) ...<Widget>[
+                            if (i > 0) const MiuixDivider(),
+                            _deviceRow(context, controller, controller.devices[i], busy),
+                          ],
+                          const MiuixDivider(),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: Text(
+                                    _chipLabel(chip),
+                                    style: context.type.footnote1.copyWith(color: colors.text),
+                                  ),
+                                ),
+                                MiuixIconButton(
+                                  icon: Icons.refresh_rounded,
+                                  tooltip: '刷新 USB 设备',
+                                  onTap: busy || controller.loadingDevices ? null : controller.refreshDevices,
+                                ),
+                                const SizedBox(width: 4),
+                                MiuixButton(
+                                  label: detecting ? '检测中…' : (chip == null ? '检测芯片' : '重新检测'),
+                                  variant: MiuixButtonVariant.secondary,
+                                  expanded: false,
+                                  height: 36,
+                                  onTap: busy || controller.selectedDeviceId.isEmpty
+                                      ? null
+                                      : controller.detectChip,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  MiuixCard(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          MiuixButton(
+                            label: controller.hasFirmware ? '更换固件' : '选择固件',
+                            variant: MiuixButtonVariant.secondary,
+                            onTap: busy || !controller.hasChip ? null : _pickFirmware,
+                          ),
+                          if (manifest != null) ...<Widget>[
+                            const SizedBox(height: 10),
+                            _firmwareSummary(context, manifest),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -407,7 +376,14 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
     );
   }
 
-  Widget _noticeRow(BuildContext context, {required IconData icon, required String text}) {
+  String _chipLabel(UsbChipInfo? chip) {
+    if (chip == null) return '';
+    final String name = chip.displayName.isEmpty ? chip.chip.toUpperCase() : chip.displayName;
+    final String mac = (chip.mac ?? '').trim();
+    return mac.isEmpty ? name : '$name · MAC $mac';
+  }
+
+  Widget _noticeRow(BuildContext context, IconData icon, String text) {
     final colors = context.colors;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
@@ -436,7 +412,6 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
     final bool selected = device.id == controller.selectedDeviceId;
     return MiuixPreferenceRow(
       title: device.summary.isEmpty ? device.displayName : device.summary,
-      subtitle: device.isNativeUsb ? '原生 USB 接口' : device.driverKind,
       leading: Icon(Icons.usb_rounded, size: 22, color: selected ? colors.primary : colors.textSecondary),
       trailing: Icon(
         selected ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded,
@@ -448,44 +423,7 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
     );
   }
 
-  Widget _chipSummary(BuildContext context, UsbChipInfo chip) {
-    final colors = context.colors;
-    final String mac = (chip.mac ?? '').trim();
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: colors.cardHigh,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Icon(Icons.memory_rounded, size: 18, color: colors.primary),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '已识别芯片：${chip.displayName.isEmpty ? chip.chip.toUpperCase() : chip.displayName}'
-                  '${mac.isEmpty ? '' : ' · MAC $mac'}',
-                  style: context.type.footnote1.copyWith(color: colors.text),
-                ),
-              ),
-            ],
-          ),
-          if (chip.secureDownloadMode) ...<Widget>[
-            const SizedBox(height: 6),
-            Text(
-              '设备处于安全下载模式，无法读取 MAC，仍可刷写已签名固件。',
-              style: context.type.footnote2.copyWith(color: colors.textTertiary),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _firmwareSummary(BuildContext context, FirmwareManifest manifest, String name) {
+  Widget _firmwareSummary(BuildContext context, FirmwareManifest manifest) {
     final colors = context.colors;
     final String boardLabel = switch (manifest.board) {
       'esp32c3' => 'ESP32-C3',
@@ -493,7 +431,7 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
       _ => manifest.board.toUpperCase(),
     };
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
       decoration: BoxDecoration(
         color: colors.cardHigh,
         borderRadius: BorderRadius.circular(12),
@@ -501,26 +439,9 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          _kv(context, '固件版本', manifest.version),
-          _kv(context, '设备类型', boardLabel),
-          _kv(context, '镜像大小', _formatBytes(manifest.size)),
-          _kv(context, '校验状态', '签名与 SHA-256 已通过'),
-          if (manifest.changelog.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 4),
-            Text(
-              '更新日志',
-              style: context.type.footnote2.copyWith(color: colors.textTertiary),
-            ),
-            const SizedBox(height: 4),
-            for (final String line in manifest.changelog.take(5))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 3),
-                child: Text(
-                  '· $line',
-                  style: context.type.footnote2.copyWith(color: colors.textSecondary),
-                ),
-              ),
-          ],
+          _kv(context, '版本', manifest.version),
+          _kv(context, '板型', boardLabel),
+          _kv(context, '大小', _formatBytes(manifest.size)),
         ],
       ),
     );
@@ -534,7 +455,7 @@ class _UsbFlashPageState extends State<UsbFlashPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           SizedBox(
-            width: 76,
+            width: 52,
             child: Text(
               key,
               style: context.type.footnote1.copyWith(color: colors.textTertiary),

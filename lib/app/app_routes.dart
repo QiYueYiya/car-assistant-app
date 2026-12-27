@@ -12,6 +12,9 @@ import '../features/usb/usb_flash_page.dart';
 /// 应用内可跳转的页面；页面层只依赖路由表，不直接引用其它 feature 的页面文件。
 enum AppPage { bindingList, automation, command, system, ota, logs, about, usbFlash }
 
+/// 根导航器 key：供 USB 插入自动打开刷写页使用。
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+
 Widget buildAppPage(AppPage page) => switch (page) {
       AppPage.bindingList => const BindingListPage(),
       AppPage.automation => const AutomationPage(),

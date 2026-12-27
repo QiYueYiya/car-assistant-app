@@ -1,6 +1,12 @@
 package top.qiyueyi.carassistant.usb
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
@@ -10,7 +16,7 @@ import java.util.concurrent.Executors
 
 /**
  * Dart <-> Android USB 刷写桥：列出 USB 串口设备、检测芯片、通过 esptool 协议写入 app 分区，
- * 并通过事件通道回传进度与日志。
+ * 并通过事件通道回传插拔、进度与日志。
  */
 internal class UsbFlashBridge(
     context: Context,
@@ -27,15 +33,52 @@ internal class UsbFlashBridge(
     }
     @Volatile private var activeThread: Thread? = null
     @Volatile private var busy = false
+    @Volatile private var pendingAttachId: String? = null
+    private val hotplugReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            val deviceId = deviceIdFromIntent(intent)
+            when (intent.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> onUsbAttached(deviceId)
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> onUsbDetached(deviceId)
+            }
+        }
+    }
 
     init {
         methodChannel.setMethodCallHandler(this)
+        val filter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            appContext.registerReceiver(hotplugReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            appContext.registerReceiver(hotplugReceiver, filter)
+        }
+    }
+
+    /** 供 MainActivity 在冷启动 intent 与 onNewIntent 中调用。 */
+    fun onUsbAttached(deviceId: String?) {
+        if (deviceId.isNullOrEmpty()) return
+        pendingAttachId = deviceId
+        mainHandler.post { eventChannel.invokeMethod("attached", mapOf("deviceId" to deviceId)) }
+    }
+
+    fun onUsbDetached(deviceId: String?) {
+        if (deviceId != null && pendingAttachId == deviceId) pendingAttachId = null
+        mainHandler.post { eventChannel.invokeMethod("detached", mapOf("deviceId" to deviceId)) }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "hasUsbHost" -> result.success(provider.hasUsbHost())
             "listDevices" -> result.success(listDevices())
+            "consumeAttachedDevice" -> {
+                val id = pendingAttachId
+                pendingAttachId = null
+                result.success(id)
+            }
             "detectChip" -> {
                 val deviceId = call.argument<String>("deviceId")
                 if (deviceId.isNullOrEmpty()) {
@@ -47,16 +90,28 @@ internal class UsbFlashBridge(
             "flash" -> {
                 val deviceId = call.argument<String>("deviceId")
                 val chip = call.argument<String>("chip")
-                val imageName = call.argument<String>("imageName")
-                val address = call.argument<Int>("address")
-                val bytes = call.argument<ByteArray>("bytes")
-                if (deviceId.isNullOrEmpty() || chip.isNullOrEmpty() || imageName.isNullOrEmpty() ||
-                    address == null || bytes == null || bytes.isEmpty()) {
+                val flashMode = call.argument<String>("flashMode") ?: "dio"
+                val flashFreq = call.argument<String>("flashFreq") ?: "80m"
+                val flashSize = call.argument<String>("flashSize") ?: "4MB"
+                val rawImages = call.argument<List<*>>("images")
+                val images = ArrayList<FlashImage>()
+                if (rawImages != null) {
+                    for (item in rawImages) {
+                        val map = item as? Map<*, *> ?: continue
+                        val name = map["name"] as? String
+                        val address = (map["address"] as? Number)?.toInt()
+                        val bytes = map["bytes"] as? ByteArray
+                        if (name.isNullOrEmpty() || address == null || bytes == null || bytes.isEmpty()) continue
+                        images.add(FlashImage(address, name, bytes))
+                    }
+                }
+                if (deviceId.isNullOrEmpty() || chip.isNullOrEmpty() ||
+                    images.isEmpty() || images.size != rawImages?.size) {
                     result.error("invalid_args", "刷写参数不完整。", null)
                     return
                 }
                 runOnWorker(result) {
-                    flash(deviceId, chip, imageName, address, bytes)
+                    flash(deviceId, chip, flashMode, flashFreq, flashSize, images)
                 }
             }
             "cancelFlash" -> {
@@ -101,9 +156,10 @@ internal class UsbFlashBridge(
     private fun flash(
         deviceId: String,
         chip: String,
-        imageName: String,
-        address: Int,
-        bytes: ByteArray
+        flashMode: String,
+        flashFreq: String,
+        flashSize: String,
+        images: List<FlashImage>
     ): Map<String, Any?> {
         if (busy) throw FlasherError("已有刷写任务正在进行，请等待完成。")
         busy = true
@@ -113,7 +169,6 @@ internal class UsbFlashBridge(
             val anchor = PortAnchor(deviceId, devices)
             val resolved = anchor.resolve(devices)
                 ?: throw FlasherError("找不到目标开发板，请返回重新选择设备并检测芯片。")
-            val images = listOf(FlashImage(address, imageName, bytes))
             val listener = FlashProgressListener { phase, percent, message, recordLog ->
                 mainHandler.post {
                     eventChannel.invokeMethod(
@@ -136,9 +191,9 @@ internal class UsbFlashBridge(
                 flasher.flash(
                     connection = conn,
                     expectedChipId = chip,
-                    flashMode = "dio",
-                    flashFreq = "80m",
-                    flashSize = "4MB",
+                    flashMode = flashMode,
+                    flashFreq = flashFreq,
+                    flashSize = flashSize,
                     images = images,
                     eraseNvs = false,
                     checkBoard = checkBoard,
@@ -188,5 +243,16 @@ internal class UsbFlashBridge(
     companion object {
         const val METHOD_CHANNEL = "top.qiyueyi.carassistant/usb_flash"
         const val EVENT_CHANNEL = "top.qiyueyi.carassistant/usb_flash_events"
+
+        fun deviceIdFromIntent(intent: Intent?): String? {
+            if (intent == null) return null
+            val device: UsbDevice? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            return device?.let { "${it.deviceName}#${it.deviceId}" }
+        }
     }
 }

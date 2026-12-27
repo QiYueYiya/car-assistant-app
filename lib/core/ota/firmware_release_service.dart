@@ -110,7 +110,15 @@ void _validateZipDirectory(Uint8List bytes) {
         throw const FirmwareReleaseException('invalid_manifest');
       }
     } else if (name == kFirmwareImageName) {
-      if (uncompressed <= 0 || uncompressed > kMaxFirmwareUnpackedBytes) {
+      if (uncompressed <= 0 || uncompressed > kFirmwareAppPartitionSize) {
+        throw const FirmwareReleaseException('package_too_large');
+      }
+    } else if (name == kFirmwareBootloaderName) {
+      if (uncompressed <= 0 || uncompressed > kFirmwareBootloaderMaxSize) {
+        throw const FirmwareReleaseException('package_too_large');
+      }
+    } else if (name == kFirmwarePartitionTableName) {
+      if (uncompressed <= 0 || uncompressed > kFirmwarePartitionTableMaxSize) {
         throw const FirmwareReleaseException('package_too_large');
       }
     } else if (name == kFirmwareSignatureName) {
@@ -138,6 +146,21 @@ int firmwareVersionCode(String version) {
   return major * 10000 + minor * 100 + patch;
 }
 
+/// 固件清单中的辅助镜像描述（bootloader / 分区表）。
+class FirmwareImageMeta {
+  const FirmwareImageMeta({
+    required this.filename,
+    required this.offset,
+    required this.size,
+    required this.sha256,
+  });
+
+  final String filename;
+  final int offset;
+  final int size;
+  final String sha256;
+}
+
 /// manifest.json 解析结果。
 class FirmwareManifest {
   const FirmwareManifest({
@@ -149,6 +172,8 @@ class FirmwareManifest {
     required this.filename,
     required this.size,
     required this.sha256,
+    required this.bootloader,
+    required this.partitionTable,
     required this.buildTime,
     required this.minAppVersion,
     required this.changelog,
@@ -162,6 +187,8 @@ class FirmwareManifest {
   final String filename;
   final int size;
   final String sha256;
+  final FirmwareImageMeta bootloader;
+  final FirmwareImageMeta partitionTable;
   final String buildTime;
   final String minAppVersion;
   final List<String> changelog;
@@ -179,6 +206,38 @@ class FirmwareManifest {
         throw const FirmwareReleaseException('invalid_manifest');
       }
       return value.trim();
+    }
+
+    FirmwareImageMeta parseImage(
+      String key, {
+      required String expectedFilename,
+      required int expectedOffset,
+      required int maxSize,
+    }) {
+      final Object? raw = json[key];
+      if (raw is! Map) {
+        throw const FirmwareReleaseException('invalid_manifest');
+      }
+      final Object? filename = raw['filename'];
+      final Object? offset = raw['offset'];
+      final Object? size = raw['size'];
+      final Object? digest = raw['sha256'];
+      if (filename != expectedFilename ||
+          offset is! int ||
+          offset != expectedOffset ||
+          size is! int ||
+          size <= 0 ||
+          size > maxSize ||
+          digest is! String ||
+          !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(digest)) {
+        throw const FirmwareReleaseException('invalid_manifest');
+      }
+      return FirmwareImageMeta(
+        filename: expectedFilename,
+        offset: offset,
+        size: size,
+        sha256: digest.toLowerCase(),
+      );
     }
 
     final String board = requireString('board').toLowerCase();
@@ -201,13 +260,25 @@ class FirmwareManifest {
       throw const FirmwareReleaseException('invalid_manifest');
     }
     final Object? rawSize = json['size'];
-    if (rawSize is! int || rawSize <= 0) {
+    if (rawSize is! int || rawSize <= 0 || rawSize > kFirmwareAppPartitionSize) {
       throw const FirmwareReleaseException('invalid_manifest');
     }
     final String sha256Hex = requireString('sha256').toLowerCase();
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256Hex)) {
       throw const FirmwareReleaseException('invalid_manifest');
     }
+    final FirmwareImageMeta bootloader = parseImage(
+      'bootloader',
+      expectedFilename: kFirmwareBootloaderName,
+      expectedOffset: kFirmwareBootloaderOffset,
+      maxSize: kFirmwareBootloaderMaxSize,
+    );
+    final FirmwareImageMeta partitionTable = parseImage(
+      'partition_table',
+      expectedFilename: kFirmwarePartitionTableName,
+      expectedOffset: kFirmwarePartitionTableOffset,
+      maxSize: kFirmwarePartitionTableMaxSize,
+    );
     final String buildTime = requireString('build_time');
     if (DateTime.tryParse(buildTime) == null) {
       throw const FirmwareReleaseException('invalid_manifest');
@@ -236,6 +307,8 @@ class FirmwareManifest {
       filename: filename,
       size: rawSize,
       sha256: sha256Hex,
+      bootloader: bootloader,
+      partitionTable: partitionTable,
       buildTime: buildTime,
       minAppVersion: minAppVersion,
       changelog: List<String>.unmodifiable(changelog),
@@ -248,6 +321,8 @@ class FirmwareReleasePackage {
   const FirmwareReleasePackage({
     required this.manifest,
     required this.firmware,
+    required this.bootloader,
+    required this.partitionTable,
     required this.manifestBytes,
     required this.signature,
     required this.releaseTag,
@@ -257,6 +332,8 @@ class FirmwareReleasePackage {
 
   final FirmwareManifest manifest;
   final Uint8List firmware;
+  final Uint8List bootloader;
+  final Uint8List partitionTable;
 
   /// zip 内 manifest.json 的原始字节（写入前复验签名用）。
   final Uint8List manifestBytes;
@@ -290,6 +367,59 @@ void verifyFirmwareIntegrity(FirmwareManifest manifest, List<int> firmware) {
   final String digest = sha256.convert(firmware).toString().toLowerCase();
   if (digest != manifest.sha256) {
     throw const FirmwareReleaseException('firmware_checksum_mismatch');
+  }
+}
+
+/// 校验辅助镜像（bootloader / 分区表）的大小与 SHA-256。
+void verifyImageMetaIntegrity(
+  FirmwareImageMeta meta,
+  Uint8List bytes, {
+  required String sizeCode,
+  required String checksumCode,
+}) {
+  if (bytes.length != meta.size) {
+    throw FirmwareReleaseException(sizeCode);
+  }
+  final String digest = sha256.convert(bytes).toString().toLowerCase();
+  if (digest != meta.sha256) {
+    throw FirmwareReleaseException(checksumCode);
+  }
+}
+
+/// 校验 bootloader 为对应芯片的 ESP32 镜像（0xE9 魔数 + 镜像头芯片 ID）。
+void verifyBootloaderImage(FirmwareImageMeta meta, Uint8List bytes, String board) {
+  final int? expectedChipId = kFirmwareBoardChipIds[board];
+  if (expectedChipId == null) {
+    throw const FirmwareReleaseException('unsupported_board');
+  }
+  if (bytes.length < 24 || bytes[0] != 0xE9) {
+    throw const FirmwareReleaseException('invalid_bootloader');
+  }
+  final int chipId = bytes[12] | (bytes[13] << 8);
+  if (chipId != expectedChipId) {
+    throw const FirmwareReleaseException('invalid_bootloader');
+  }
+}
+
+/// 校验分区表标头（0xAA 0x50）。
+void verifyPartitionTableImage(Uint8List bytes) {
+  if (bytes.length < 32 || bytes[0] != 0xAA || bytes[1] != 0x50) {
+    throw const FirmwareReleaseException('invalid_partition_table');
+  }
+}
+
+/// 校验 app 镜像为对应芯片的 ESP32 镜像（0xE9 魔数 + 镜像头芯片 ID）。
+void verifyFirmwareImage(Uint8List bytes, String board) {
+  final int? expectedChipId = kFirmwareBoardChipIds[board];
+  if (expectedChipId == null) {
+    throw const FirmwareReleaseException('unsupported_board');
+  }
+  if (bytes.length < 24 || bytes[0] != 0xE9) {
+    throw const FirmwareReleaseException('invalid_firmware_image');
+  }
+  final int chipId = bytes[12] | (bytes[13] << 8);
+  if (chipId != expectedChipId) {
+    throw const FirmwareReleaseException('invalid_firmware_image');
   }
 }
 
@@ -373,7 +503,11 @@ FirmwareReleasePackage unpackFirmwareZip(
     files[name] = file;
   }
   if (files.keys.any((String name) =>
-      name != kFirmwareManifestName && name != kFirmwareImageName && name != kFirmwareSignatureName)) {
+      name != kFirmwareManifestName &&
+      name != kFirmwareImageName &&
+      name != kFirmwareBootloaderName &&
+      name != kFirmwarePartitionTableName &&
+      name != kFirmwareSignatureName)) {
     throw const FirmwareReleaseException('invalid_zip');
   }
   final ArchiveFile? manifestFile = files[kFirmwareManifestName];
@@ -428,14 +562,47 @@ FirmwareReleasePackage unpackFirmwareZip(
   if (firmwareFile == null) {
     throw const FirmwareReleaseException('firmware_missing');
   }
-  if (firmwareFile.size > kMaxFirmwareUnpackedBytes) {
+  if (firmwareFile.size > kFirmwareAppPartitionSize) {
+    throw const FirmwareReleaseException('package_too_large');
+  }
+  final ArchiveFile? bootloaderFile = files[manifest.bootloader.filename];
+  if (bootloaderFile == null) {
+    throw const FirmwareReleaseException('bootloader_missing');
+  }
+  if (bootloaderFile.size > kFirmwareBootloaderMaxSize) {
+    throw const FirmwareReleaseException('package_too_large');
+  }
+  final ArchiveFile? partitionTableFile = files[manifest.partitionTable.filename];
+  if (partitionTableFile == null) {
+    throw const FirmwareReleaseException('partition_table_missing');
+  }
+  if (partitionTableFile.size > kFirmwarePartitionTableMaxSize) {
     throw const FirmwareReleaseException('package_too_large');
   }
   final Uint8List firmware = _archiveFileBytes(firmwareFile);
+  final Uint8List bootloader = _archiveFileBytes(bootloaderFile);
+  final Uint8List partitionTable = _archiveFileBytes(partitionTableFile);
   verifyFirmwareIntegrity(manifest, firmware);
+  verifyFirmwareImage(firmware, normalizedBoard);
+  verifyImageMetaIntegrity(
+    manifest.bootloader,
+    bootloader,
+    sizeCode: 'bootloader_size_mismatch',
+    checksumCode: 'bootloader_checksum_mismatch',
+  );
+  verifyBootloaderImage(manifest.bootloader, bootloader, normalizedBoard);
+  verifyImageMetaIntegrity(
+    manifest.partitionTable,
+    partitionTable,
+    sizeCode: 'partition_table_size_mismatch',
+    checksumCode: 'partition_table_checksum_mismatch',
+  );
+  verifyPartitionTableImage(partitionTable);
   return FirmwareReleasePackage(
     manifest: manifest,
     firmware: firmware,
+    bootloader: bootloader,
+    partitionTable: partitionTable,
     manifestBytes: manifestBytes,
     signature: signature,
     releaseTag: '',
@@ -635,7 +802,7 @@ class FirmwareReleaseService {
       throw const FirmwareReleaseException('package_checksum_mismatch');
     }
 
-    // 2) 解压 zip，读取 manifest.json 与 firmware.bin，完成固件级校验。
+    // 2) 解压 zip，读取 manifest.json 与全部镜像，完成签名/镜像级校验。
     final FirmwareReleasePackage package = unpackFirmwareZip(
       zipBytes,
       zipName: zipName,
@@ -646,6 +813,8 @@ class FirmwareReleaseService {
     return FirmwareReleasePackage(
       manifest: package.manifest,
       firmware: package.firmware,
+      bootloader: package.bootloader,
+      partitionTable: package.partitionTable,
       manifestBytes: package.manifestBytes,
       signature: package.signature,
       releaseTag: releaseTag,

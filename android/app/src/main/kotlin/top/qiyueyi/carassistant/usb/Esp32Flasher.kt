@@ -709,7 +709,13 @@ internal class Esp32Flasher(
         const val NVS_OFFSET = 0x9000
         const val NVS_SIZE = 0x5000
         const val BOOTLOADER_OFFSET = 0x0
+        const val BOOTLOADER_MAX_SIZE = 0x8000
+        const val PARTITION_TABLE_OFFSET = 0x8000
+        const val PARTITION_TABLE_MAX_SIZE = 0x1000
+        const val OTADATA_OFFSET = 0xE000
+        const val OTADATA_SIZE = 0x2000
         const val APP_OFFSET = 0x10000
+        const val APP_PARTITION_SIZE = 0x1E0000
 
         internal const val SLIP_END = 0xC0
         internal const val SLIP_ESC = 0xDB
@@ -745,21 +751,54 @@ internal class Esp32Flasher(
         private const val CHECKSUM_MAGIC = 0xEF
         private val OHAI = "OHAI".toByteArray(Charsets.US_ASCII)
 
-        /** Validates the app image header matches the detected chip before writing. */
+        /** 校验整包镜像布局：bootloader@0x0、分区表@0x8000、otadata@0xE000、app@0x10000。 */
         fun validateImages(images: List<FlashImage>, chip: EspChipTarget) {
+            if (images.isEmpty()) throw FlasherError("没有可刷写的固件镜像。")
+            val seen = HashSet<Int>()
             for (image in images) {
                 val data = image.payload
                 if (data.isEmpty()) throw FlasherError("${image.name} 镜像为空。")
-                if (image.address != APP_OFFSET) {
-                    throw FlasherError("只允许写入 app 分区（0x$APP_OFFSET）。")
+                if (!seen.add(image.address)) {
+                    throw FlasherError("镜像地址重复：0x${image.address.toString(16)}。")
                 }
-                if (data.size < 24 || (data[0].toInt() and 0xFF) != 0xE9) {
-                    throw FlasherError("${image.name} 不是有效的 ESP32 应用镜像。")
+                when (image.address) {
+                    BOOTLOADER_OFFSET -> {
+                        if (data.size > BOOTLOADER_MAX_SIZE) {
+                            throw FlasherError("${image.name} 超过引导程序大小限制。")
+                        }
+                        validateEspImage(data, chip, "${image.name} 引导程序")
+                    }
+                    PARTITION_TABLE_OFFSET -> {
+                        if (data.size > PARTITION_TABLE_MAX_SIZE) {
+                            throw FlasherError("${image.name} 超过分区表大小限制。")
+                        }
+                        if (data.size < 32 || (data[0].toInt() and 0xFF) != 0xAA || (data[1].toInt() and 0xFF) != 0x50) {
+                            throw FlasherError("${image.name} 分区表标头无效。")
+                        }
+                    }
+                    OTADATA_OFFSET -> {
+                        if (data.size != OTADATA_SIZE) {
+                            throw FlasherError("${image.name} 大小必须为 $OTADATA_SIZE 字节。")
+                        }
+                    }
+                    APP_OFFSET -> {
+                        if (data.size > APP_PARTITION_SIZE) {
+                            throw FlasherError("${image.name} 超出 app 分区容量。")
+                        }
+                        validateEspImage(data, chip, "${image.name} 应用镜像")
+                    }
+                    else -> throw FlasherError("不支持的镜像地址：0x${image.address.toString(16)}。")
                 }
-                val chipId = (data[12].toInt() and 0xFF) or ((data[13].toInt() and 0xFF) shl 8)
-                if (chipId != chip.imageChipId) {
-                    throw FlasherError("${image.name} 镜像头无效或芯片不匹配。")
-                }
+            }
+        }
+
+        private fun validateEspImage(data: ByteArray, chip: EspChipTarget, label: String) {
+            if (data.size < 24 || (data[0].toInt() and 0xFF) != 0xE9) {
+                throw FlasherError("${label}不是有效的 ESP32 镜像。")
+            }
+            val chipId = (data[12].toInt() and 0xFF) or ((data[13].toInt() and 0xFF) shl 8)
+            if (chipId != chip.imageChipId) {
+                throw FlasherError("${label}芯片不匹配。")
             }
         }
 

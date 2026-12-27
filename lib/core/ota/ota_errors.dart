@@ -10,8 +10,17 @@ class OtaErrorCode {
   static const String packageTooLarge = 'package_too_large';
   static const String releaseFailed = 'release_failed';
   static const String firmwareMissing = 'firmware_missing';
+  static const String bootloaderMissing = 'bootloader_missing';
+  static const String partitionTableMissing = 'partition_table_missing';
   static const String firmwareChecksumMismatch = 'firmware_checksum_mismatch';
   static const String firmwareSizeMismatch = 'firmware_size_mismatch';
+  static const String bootloaderChecksumMismatch = 'bootloader_checksum_mismatch';
+  static const String bootloaderSizeMismatch = 'bootloader_size_mismatch';
+  static const String partitionTableChecksumMismatch = 'partition_table_checksum_mismatch';
+  static const String partitionTableSizeMismatch = 'partition_table_size_mismatch';
+  static const String invalidFirmwareImage = 'invalid_firmware_image';
+  static const String invalidBootloader = 'invalid_bootloader';
+  static const String invalidPartitionTable = 'invalid_partition_table';
   static const String packageChecksumMismatch = 'package_checksum_mismatch';
   static const String missingSignature = 'missing_signature';
   static const String invalidSignature = 'invalid_signature';
@@ -34,8 +43,17 @@ const Map<String, String> _otaErrorLabels = <String, String>{
   OtaErrorCode.packageTooLarge: '固件包超出大小限制',
   OtaErrorCode.releaseFailed: '检查更新失败',
   OtaErrorCode.firmwareMissing: '固件包缺少固件镜像',
+  OtaErrorCode.bootloaderMissing: '固件包缺少引导程序',
+  OtaErrorCode.partitionTableMissing: '固件包缺少分区表',
   OtaErrorCode.firmwareChecksumMismatch: '固件校验失败',
   OtaErrorCode.firmwareSizeMismatch: '固件大小不一致',
+  OtaErrorCode.bootloaderChecksumMismatch: '引导程序校验失败',
+  OtaErrorCode.bootloaderSizeMismatch: '引导程序大小不一致',
+  OtaErrorCode.partitionTableChecksumMismatch: '分区表校验失败',
+  OtaErrorCode.partitionTableSizeMismatch: '分区表大小不一致',
+  OtaErrorCode.invalidFirmwareImage: '固件镜像无效或芯片不匹配',
+  OtaErrorCode.invalidBootloader: '引导程序无效或芯片不匹配',
+  OtaErrorCode.invalidPartitionTable: '分区表无效',
   OtaErrorCode.packageChecksumMismatch: '固件包校验失败',
   OtaErrorCode.missingSignature: '固件包缺少签名文件',
   OtaErrorCode.invalidSignature: '固件签名校验失败',
